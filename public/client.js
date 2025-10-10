@@ -19,11 +19,13 @@ const clientState = {
     diceAnimationInterval: null,
     rollModalCloseTimeout: null,
     rollResponseTimeout: null,
+    spectatorToastTimeout: null, // For the new spectator roll toast
     helpModalPage: 0,
     isFirstTurnTutorialActive: false,
     hasSeenSkillChallengePrompt: false, // Prevents re-opening the modal
     lastLogLength: 0, // For tracking new log entries for toasts
     activeLegacyClassTab: 'Barbarian', // Default tab for the legacy screen
+    selectedLevelUpStat: null,
 };
 
 // --- HELPERS ---
@@ -236,6 +238,18 @@ const voiceChatManager = {
 };
 
 
+// A minimal set of class data needed for the Legacy screen, since we don't have
+// server data until we're in a room.
+const staticClassData = {
+    Barbarian: { stats: { str: 4, dex: 2, con: 4, int: 0, wis: 0, cha: 1 }, primaryStat: 'str' },
+    Cleric:    { stats: { str: 2, dex: 0, con: 3, int: 1, wis: 4, cha: 2 }, primaryStat: 'wis' },
+    Mage:      { stats: { str: 0, dex: 2, con: 2, int: 5, wis: 2, cha: 1 }, primaryStat: 'int' },
+    Ranger:    { stats: { str: 1, dex: 4, con: 3, int: 1, wis: 3, cha: 0 }, primaryStat: 'dex' },
+    Rogue:     { stats: { str: 1, dex: 5, con: 2, int: 2, wis: 0, cha: 3 }, primaryStat: 'dex' },
+    Warrior:   { stats: { str: 5, dex: 1, con: 4, int: 0, wis: 1, cha: 1 }, primaryStat: 'str' },
+};
+
+
 // --- 2. CORE RENDERING ENGINE ---
 
 /**
@@ -264,7 +278,7 @@ function createActionButton(action, text, btnClass) {
     };
 
     const btn = document.createElement('button');
-    btn.className = `btn btn-xs ${btnClass}`;
+    btn.className = `btn btn-sm ${btnClass}`;
     btn.dataset.action = action;
     
     const iconHTML = `<span class="material-symbols-outlined">${actionIconMap[action] || 'touch_app'}</span>`;
@@ -381,7 +395,7 @@ function createCardElement(card, options = {}) {
     // Add info button to inspect the card
     const infoBtn = document.createElement('button');
     infoBtn.className = 'card-info-btn';
-    infoBtn.innerHTML = `<span class="material-symbols-outlined">info</span>`;
+    infoBtn.innerHTML = `<span class="material-symbols-outlined">search</span>`;
     cardDiv.appendChild(infoBtn);
 
     const actionContainer = document.createElement('div');
@@ -440,20 +454,24 @@ function renderUI() {
     const newLogEntries = chatLog.slice(clientState.lastLogLength);
     newLogEntries.forEach(entry => {
         const isMyAction = entry.playerId === myId || entry.rollerId === myId;
-        const isToastable = !['chat', 'narrative', 'system'].includes(entry.type);
+        const isToastable = !['chat', 'narrative', 'system', 'combat', 'combat-hit'].includes(entry.type);
         if (isToastable && !isMyAction) {
             showToast(entry.text, 'info');
         }
     });
     clientState.lastLogLength = chatLog.length;
 
-
-    // Game Paused Overlay
+    // Game Paused Overlay - Context-Aware Logic
     const pauseModal = get('game-paused-modal');
-    if (isPaused) {
+    // We only want to show the generic "Game Paused" modal for reasons that DON'T have their own UI.
+    // Leveling up has its own modal, so we'll check if any player is currently in that state.
+    const aPlayerIsLevelingUp = Object.values(players).some(p => p.pendingAction?.actionType === 'levelUp');
+
+    if (isPaused && !aPlayerIsLevelingUp) {
         get('game-paused-reason').textContent = pauseReason;
         pauseModal.classList.remove('hidden');
     } else {
+        // Hide the generic pause modal if the game isn't paused, OR if it's paused for a level-up.
         pauseModal.classList.add('hidden');
     }
 
@@ -727,40 +745,55 @@ function renderPartyHope(hope) {
     else if (hope >= 7) { hopeLabel = 'Hopeful'; hopeClass = 'hopeful'; }
 
     queryAll('[data-container="party-hope-meter"]').forEach(container => {
+        // The container is the resource bar
         container.className = container.className.replace(/despairing|struggling|neutral|hopeful|inspired/g, '').trim() + ` ${hopeClass}`;
         container.classList.remove('hidden');
-    });
 
-    queryAll('[data-container="party-hope-bar"]').forEach(el => el.style.width = `${hopePercent}%`);
-    // Desktop and mobile have slightly different text formats
-    get('party-hope-text-desktop').textContent = `${hopeLabel} ${hope}/10`;
-    get('party-hope-text-mobile').textContent = `${hope}/10`;
+        const barFill = container.querySelector('[data-container="party-hope-bar"]');
+        if (barFill) barFill.style.width = `${hopePercent}%`;
+
+        const textEl = container.querySelector('[data-container="party-hope-text"]');
+        if (textEl) {
+            textEl.textContent = `${hopeLabel} ${hope}/10`;
+        }
+    });
 }
 
 function renderCharacterPanel(desktopContainer, mobileContainer, player, isMyTurn) {
-    const { stats, class: className, baseStats, statBonuses } = player;
-    if (!baseStats || !statBonuses) return;
+    const { stats, class: className } = player;
+    if (!stats || !className) return;
     const classData = currentRoomState.staticData.classes[className];
 
-    const renderStatLine = (label, icon, iconColor, baseValue, bonusValue, isPrefix = false) => {
-        let bonusHtml = '';
-        if (bonusValue && bonusValue !== 0) {
-            const sign = bonusValue > 0 ? '+' : '';
-            const bonusClass = bonusValue > 0 ? 'stat-bonus' : 'stat-debuff';
-            bonusHtml = ` <span class="${bonusClass}">(${sign}${bonusValue})</span>`;
-        }
-        const prefix = (isPrefix && baseValue > 0) ? '+' : '';
-        return `<div class="stat-line">
-                    <span class="material-symbols-outlined" style="color:var(--stat-color-${iconColor})">${icon}</span>
-                    <span class="stat-label">${label}</span>
-                    <span class="stat-value">${prefix}${baseValue}${bonusHtml}</span>
-                </div>`;
+    // --- REFACTORED: Specific rendering functions for clarity ---
+    const renderCoreStatLine = (label, icon, iconColor, value) => `
+        <div class="stat-line">
+            <span class="material-symbols-outlined" style="color:var(--stat-color-${iconColor})">${icon}</span>
+            <span class="stat-label">${label}</span>
+            <span class="stat-value core-stat">${value}</span>
+        </div>`;
+    
+    const renderDerivedStatLine = (label, icon, iconColor, currentValue, maxValue) => `
+        <div class="stat-line">
+            <span class="material-symbols-outlined" style="color:var(--stat-color-${iconColor})">${icon}</span>
+            <span class="stat-label">${label}</span>
+            <span class="stat-value derived-stat">${currentValue} / ${maxValue}</span>
+        </div>`;
+
+    const renderTotalBonusStatLine = (label, icon, iconColor, totalValue) => {
+        const sign = totalValue >= 0 ? '+' : '';
+        const valueClass = totalValue >= 0 ? 'positive' : 'negative';
+        return `
+            <div class="stat-line">
+                <span class="material-symbols-outlined" style="color:var(--stat-color-${iconColor})">${icon}</span>
+                <span class="stat-label">${label}</span>
+                <span class="stat-value total-bonus ${valueClass}">${sign}${totalValue}</span>
+            </div>`;
     };
     
     const xpPercent = player.xpToNextLevel > 0 ? (player.xp / player.xpToNextLevel) * 100 : 0;
     const xpBarHTML = `
-        <div class="resource-bar">
-            <span class="material-symbols-outlined resource-icon xp">military_tech</span>
+        <div class="resource-bar xp-bar-character-panel">
+            <span class="material-symbols-outlined resource-icon xp">workspace_premium</span>
             <div class="progress-bar-wrapper">
                 <div class="progress-bar xp">
                     <div class="progress-bar-fill" style="width: ${xpPercent}%"></div>
@@ -774,21 +807,21 @@ function renderCharacterPanel(desktopContainer, mobileContainer, player, isMyTur
         <h2 class="panel-header player-class-header">${player.name} - Lvl ${player.level} ${className}</h2>
         <div class="panel-content">
             <div class="player-stats">
-                 <div class="stat-line"><span class="material-symbols-outlined" style="color:var(--stat-color-hp)">favorite</span><span class="stat-label">Health</span><span class="stat-value">${stats.currentHp} / ${stats.maxHp}</span></div>
-                 <div class="stat-line shield-hp-line ${stats.shieldHp > 0 ? '' : 'hidden'}"><span class="material-symbols-outlined" style="color:var(--stat-color-shield-hp)">shield</span><span class="stat-label">Shield</span><span class="stat-value">+${stats.shieldHp}</span></div>
-                 ${renderStatLine('Action Points', 'bolt', 'ap', baseStats.ap || 0, statBonuses.ap || 0)}
+                 ${renderDerivedStatLine('Health', 'favorite', 'hp', stats.currentHp, stats.maxHp)}
+                 <div class="stat-line shield-hp-line ${stats.shieldHp > 0 ? '' : 'hidden'}"><span class="material-symbols-outlined" style="color:var(--stat-color-shield-hp)">shield</span><span class="stat-label">Shield</span><span class="stat-value total-bonus positive">+${stats.shieldHp}</span></div>
+                 ${renderDerivedStatLine('Action Points', 'bolt', 'ap', player.currentAp, stats.maxAP)}
                  ${xpBarHTML}
-                 ${renderStatLine('Damage Bonus', 'swords', 'damage', baseStats.damageBonus || 0, statBonuses.damageBonus || 0, true)}
-                 ${renderStatLine('Shield Bonus', 'security', 'shield', baseStats.shieldBonus || 0, statBonuses.shieldBonus || 0, true)}
-                 ${renderStatLine('Hit Bonus', 'colorize', 'int', (baseStats.hitBonus || 0) + (player.statBonuses.hitBonus || 0) , stats.hitBonus - ((baseStats.hitBonus || 0) + (player.statBonuses.hitBonus || 0)), true)}
+                 ${renderTotalBonusStatLine('Damage Bonus', 'swords', 'damage', stats.damageBonus)}
+                 ${renderTotalBonusStatLine('Shield Bonus', 'security', 'shield', stats.shieldBonus)}
+                 ${renderTotalBonusStatLine('Hit Bonus', 'colorize', 'int', stats.hitBonus)}
             </div>
             <div class="player-stats core-stats">
-                 ${renderStatLine('Strength', 'fitness_center', 'str', baseStats.str || 0, statBonuses.str || 0)}
-                 ${renderStatLine('Dexterity', 'sprint', 'dex', baseStats.dex || 0, statBonuses.dex || 0)}
-                 ${renderStatLine('Constitution', 'shield_person', 'con', baseStats.con || 0, statBonuses.con || 0)}
-                 ${renderStatLine('Intelligence', 'school', 'int', baseStats.int || 0, statBonuses.int || 0)}
-                 ${renderStatLine('Wisdom', 'self_improvement', 'wis', baseStats.wis || 0, statBonuses.wis || 0)}
-                 ${renderStatLine('Charisma', 'star', 'cha', baseStats.cha || 0, statBonuses.cha || 0)}
+                 ${renderCoreStatLine('Strength', 'fitness_center', 'str', stats.str)}
+                 ${renderCoreStatLine('Dexterity', 'sprint', 'dex', stats.dex)}
+                 ${renderCoreStatLine('Constitution', 'shield_person', 'con', stats.con)}
+                 ${renderCoreStatLine('Intelligence', 'school', 'int', stats.int)}
+                 ${renderCoreStatLine('Wisdom', 'self_improvement', 'wis', stats.wis)}
+                 ${renderCoreStatLine('Charisma', 'star', 'cha', stats.cha)}
             </div>
              ${classData && isMyTurn ? `
                  <div class="class-ability-card">
@@ -806,6 +839,7 @@ function renderCharacterPanel(desktopContainer, mobileContainer, player, isMyTur
         mobileContainer.innerHTML = `<div class="panel mobile-panel">${statsHTML}</div>`;
     }
 }
+
 
 function renderHandAndEquipment(player, isMyTurn) {
     const handContainers = queryAll('[data-container="player-hand"]');
@@ -955,9 +989,7 @@ function initializeUI() {
                 startWithWeapon: get('setting-weapon').checked,
                 startWithArmor: get('setting-armor').checked,
                 startingItems: parseInt(get('setting-items').value, 10),
-                startingSpells: parseInt(get('setting-spells').value, 10),
-                lootDropRate: parseInt(get('setting-loot-rate').value, 10),
-                discoveryRolls: get('setting-discovery-rolls').checked
+                startingSpells: parseInt(get('setting-spells').value, 10)
             };
         }
         socket.emit('createRoom', payload);
@@ -984,7 +1016,7 @@ function initializeUI() {
         get('menu-screen').classList.add('active');
     });
 
-    get('legacy-upgrades-container').addEventListener('click', e => {
+    get('legacy-class-content').addEventListener('click', e => {
         const button = e.target.closest('.account-upgrade-btn');
         if (button) {
             const { className, stat } = button.dataset;
@@ -994,8 +1026,8 @@ function initializeUI() {
         }
     });
 
-    get('legacy-class-tabs').addEventListener('click', e => {
-        const button = e.target.closest('.tab-btn');
+    get('legacy-class-nav').addEventListener('click', e => {
+        const button = e.target.closest('.legacy-nav-item');
         if (button) {
             const className = button.dataset.className;
             clientState.activeLegacyClassTab = className;
@@ -1045,7 +1077,13 @@ function handleGameAreaClick(e) {
 
             switch (action) {
                 case 'equip':
-                    socket.emit('equipItem', { cardId });
+                    if (cardInHand) {
+                        showConfirmationModal({
+                            title: 'Equip Item',
+                            prompt: `Spend 1 AP to equip <strong>${cardInHand.name}</strong>?`,
+                            onConfirm: () => socket.emit('equipItem', { cardId })
+                        });
+                    }
                     break;
                 case 'useConsumable':
                     if (cardInHand) handleUseConsumable(cardInHand);
@@ -1064,7 +1102,13 @@ function handleGameAreaClick(e) {
                     });
                     break;
                 case 'discardCard':
-                    socket.emit('playerAction', { action: 'discardCard', cardId });
+                    if (cardInHand) {
+                        showConfirmationModal({
+                            title: 'Discard Card',
+                            prompt: `Are you sure you want to discard <strong>${cardInHand.name}</strong>? This cannot be undone.`,
+                            onConfirm: () => socket.emit('playerAction', { action: 'discardCard', cardId })
+                        });
+                    }
                     break;
             }
             clientState.selectedHandCardId = null; // Deselect card after an action is taken
@@ -1099,12 +1143,22 @@ function handleGameAreaClick(e) {
     } else if (cardElement.classList.contains('targetable')) {
         const monsterId = cardElement.dataset.monsterId;
         if (clientState.selectedWeaponId) {
-            if (clientState.isFirstTurnTutorialActive) {
-                clientState.isFirstTurnTutorialActive = false;
+            const weapon = Object.values(myPlayer.equipment).find(e => e?.id === clientState.selectedWeaponId) || { name: 'Unarmed Strike' };
+            const monster = currentRoomState.gameState.board.monsters.find(m => m.id === monsterId);
+            if (weapon && monster) {
+                showConfirmationModal({
+                    title: 'Confirm Attack',
+                    prompt: `Attack <strong>${monster.name}</strong> with <strong>${weapon.name}</strong>?`,
+                    onConfirm: () => {
+                        if (clientState.isFirstTurnTutorialActive) {
+                            clientState.isFirstTurnTutorialActive = false;
+                        }
+                        showNarrativeModal(clientState.selectedWeaponId, monsterId);
+                        clientState.selectedWeaponId = null;
+                        renderUI(); // Re-render to remove selection highlight
+                    }
+                });
             }
-            showNarrativeModal(clientState.selectedWeaponId, monsterId);
-            clientState.selectedWeaponId = null;
-            renderUI(); // Re-render to remove selection highlight
         }
     }
 }
@@ -1112,6 +1166,14 @@ function handleGameAreaClick(e) {
 
 function initializeGameUIListeners() {
     get('game-area').addEventListener('click', handleGameAreaClick);
+    
+    // Player List Collapse/Expand Toggle (Desktop)
+    const playerListHeader = get('player-list-header');
+    if (playerListHeader) {
+        playerListHeader.addEventListener('click', () => {
+            get('player-list-display').classList.toggle('collapsed');
+        });
+    }
     
     document.body.addEventListener('click', (e) => {
         const target = e.target;
@@ -1194,11 +1256,11 @@ function initializeGameUIListeners() {
         get('mobile-menu-dropdown').classList.toggle('hidden');
     });
 
-    get('mobile-drawer-toggle-btn').addEventListener('click', (e) => {
+    get('mobile-drawer-handle').addEventListener('click', (e) => {
         e.stopPropagation();
-        const btn = e.currentTarget;
+        const handle = e.currentTarget;
         const drawer = get('mobile-top-drawer');
-        btn.classList.toggle('toggled');
+        handle.classList.toggle('toggled');
         drawer.classList.toggle('active');
     });
 
@@ -1209,7 +1271,7 @@ function initializeGameUIListeners() {
         }
         if (!e.target.closest('.mobile-header') && !e.target.closest('#mobile-top-drawer')) {
             get('mobile-top-drawer').classList.remove('active');
-            get('mobile-drawer-toggle-btn').classList.remove('toggled');
+            get('mobile-drawer-handle').classList.remove('toggled');
         }
     });
 
@@ -1300,11 +1362,26 @@ function initializeGameUIListeners() {
         }
     });
     get('card-inspector-content').addEventListener('click', (e) => {
-        if (e.target.closest('.card-inspector-close-btn')) {
+        if (e.target.closest('.modal-close-btn')) {
             get('card-inspector-modal').classList.add('hidden');
         } else {
             e.stopPropagation();
         }
+    });
+
+    get('level-up-confirm-btn').addEventListener('click', () => {
+        if (clientState.selectedLevelUpStat) {
+            socket.emit('playerAction', {
+                action: 'resolveLevelUpChoice',
+                stat: clientState.selectedLevelUpStat
+            });
+            get('level-up-modal').classList.add('hidden');
+            clientState.selectedLevelUpStat = null;
+        }
+    });
+
+    get('confirmation-cancel-btn').addEventListener('click', () => {
+        get('confirmation-modal').classList.add('hidden');
     });
 }
 
@@ -1350,6 +1427,24 @@ function showYourTurnPopup() {
     setTimeout(() => popup.classList.add('hidden'), 2500);
 }
 
+function showConfirmationModal({ title, prompt, onConfirm }) {
+    const modal = get('confirmation-modal');
+    get('confirmation-title').textContent = title;
+    get('confirmation-prompt').innerHTML = prompt;
+
+    const confirmBtn = get('confirmation-confirm-btn');
+    // Clone and replace to remove old event listeners
+    const newConfirmBtn = confirmBtn.cloneNode(true);
+    confirmBtn.parentNode.replaceChild(newConfirmBtn, confirmBtn);
+
+    newConfirmBtn.onclick = () => {
+        onConfirm();
+        modal.classList.add('hidden');
+    };
+
+    modal.classList.remove('hidden');
+}
+
 function showTargetSelectionModal({ title, prompt, targets, onSelect, onCancel }) {
     const modal = get('target-selection-modal');
     const targetList = get('target-selection-list');
@@ -1389,10 +1484,9 @@ function showNarrativeModal(weaponId, targetId) {
     get('narrative-modal').classList.remove('hidden');
 }
 
-function showGameOverModal({ winner, score }) {
+function showGameOverModal({ winner, runXp, bonusXp }) {
     const title = get('game-over-title');
     const message = get('game-over-message');
-    const scoreContainer = get('game-over-score');
     
     if (winner === 'Explorers') {
         title.textContent = "Victory!";
@@ -1402,12 +1496,11 @@ function showGameOverModal({ winner, score }) {
         message.textContent = "Your party has fallen. The darkness claims another victory. But your legend grows...";
     }
     
-    scoreContainer.innerHTML = `
-        <p>Run Score: ${score}</p>
-        <p>+${score} Account XP Earned!</p>
-    `;
-
-    accountManager.addXp(score);
+    const totalXp = runXp + bonusXp;
+    get('game-over-run-xp').textContent = runXp;
+    get('game-over-bonus-xp').textContent = bonusXp;
+    get('game-over-total-xp').textContent = totalXp;
+    
     get('game-over-modal').classList.remove('hidden');
 }
 
@@ -1555,38 +1648,132 @@ function handleCastSpell(card) {
     }
 }
 
+/**
+ * Creates a detailed, stat-block style view for a card.
+ * @param {object} card - The full card data object.
+ * @returns {HTMLElement} The HTML element for the detailed view.
+ */
+function createDetailedCardView(card) {
+    const container = document.createElement('div');
+    container.className = 'detailed-card-view';
+
+    const createStatLine = (label, value, icon, iconColor) => {
+        if (value === undefined || value === null || value === '' || (value === 0 && (label.toLowerCase().includes('bonus') || ['str', 'dex', 'con', 'int', 'wis', 'cha'].includes(label.toLowerCase())))) return '';
+        const iconHTML = icon ? `<span class="material-symbols-outlined icon-${iconColor || 'default'}">${icon}</span>` : '';
+        const valueHTML = `<span class="stat-value">${value}</span>`;
+        return `<div class="stat-line">
+                    ${iconHTML}
+                    <span class="stat-label">${label}</span>
+                    ${valueHTML}
+                </div>`;
+    };
+
+    const bonusIconMap = {
+        ap: { icon: 'bolt', color: 'ap' }, 
+        damageBonus: { icon: 'swords', color: 'damage' }, 
+        shieldBonus: { icon: 'security', color: 'shield' }, 
+        maxHp: { icon: 'favorite', color: 'hp' },
+        hitBonus: { icon: 'colorize', color: 'int' },
+        str: { icon: 'fitness_center', color: 'str' }, 
+        dex: { icon: 'sprint', color: 'dex' }, 
+        con: { icon: 'shield_person', color: 'con' },
+        int: { icon: 'school', color: 'int' },
+        wis: { icon: 'self_improvement', color: 'wis' }, 
+        cha: { icon: 'star', color: 'cha' }
+    };
+
+    let headerHTML = `<h2 class="detailed-card-title">${card.name}</h2>`;
+    let statsHTML = '<div class="detailed-stats-grid">';
+    
+    statsHTML += createStatLine('Type', card.type, 'category');
+    if (card.category) statsHTML += createStatLine('Category', card.category, 'sell');
+    if (card.apCost !== undefined) statsHTML += createStatLine('AP Cost', card.apCost, 'bolt', 'ap');
+    if (card.level) statsHTML += createStatLine('Spell Level', card.level, 'stars', 'special');
+    
+    if (card.type === 'Monster') {
+        statsHTML += createStatLine('Max HP', card.maxHp, 'favorite', 'hp');
+        statsHTML += createStatLine('Attack Bonus', `+${card.attackBonus}`, 'colorize', 'int');
+        statsHTML += createStatLine('Armor Class', card.requiredRollToHit, 'security', 'shield');
+        if (card.effect?.dice) statsHTML += createStatLine('Damage', card.effect.dice, 'casino', 'damage');
+        statsHTML += createStatLine('XP Value', card.xpValue, 'workspace_premium', 'xp');
+        if (card.stats) {
+            statsHTML += `</div><h3 class="detailed-card-subheader">Core Stats</h3><div class="detailed-stats-grid">`;
+            Object.entries(card.stats).forEach(([stat, value]) => {
+                const mapEntry = bonusIconMap[stat];
+                if (mapEntry) {
+                    statsHTML += createStatLine(stat.toUpperCase(), value, mapEntry.icon, mapEntry.color);
+                }
+            });
+        }
+    }
+
+    if (card.effect?.dice && card.type !== 'Monster') {
+         statsHTML += createStatLine('Effect Dice', card.effect.dice, 'casino', 'damage');
+    }
+
+    if (card.effect?.bonuses && Object.keys(card.effect.bonuses).length > 0) {
+        statsHTML += `</div><h3 class="detailed-card-subheader">Bonuses</h3><div class="detailed-stats-grid">`;
+        for (const [key, value] of Object.entries(card.effect.bonuses)) {
+             if (value === 0) continue;
+             const mapEntry = bonusIconMap[key];
+             const sign = value > 0 ? '+' : '';
+             const label = key.replace(/([A-Z])/g, ' $1').replace(/^./, str => str.toUpperCase());
+             statsHTML += createStatLine(label, `${sign}${value}`, mapEntry?.icon, mapEntry?.color);
+        }
+    }
+
+    statsHTML += '</div>';
+
+    let descriptionHTML = `<div class="detailed-card-description">
+                             <h3 class="detailed-card-subheader">Description</h3>
+                             <p>${card.effect?.description || card.description || 'No description available.'}</p>
+                           </div>`;
+    
+    let abilitiesHTML = '';
+    if (card.type === 'Monster' && card.abilities?.length > 0) {
+        abilitiesHTML = `<div class="detailed-card-abilities">
+                            <h3 class="detailed-card-subheader">Abilities</h3>
+                            ${card.abilities.map(ability => `<div class="ability-item"><strong>${ability.name}:</strong> ${ability.description}</div>`).join('')}
+                        </div>`;
+    }
+
+    container.innerHTML = headerHTML + statsHTML + descriptionHTML + abilitiesHTML;
+    return container;
+}
+
+
 function showCardInspectorModal(cardId) {
-    const allCards = [
-        ...Object.values(currentRoomState.players).flatMap(p => [...p.hand, ...Object.values(p.equipment)]),
-        ...currentRoomState.gameState.board.monsters,
-        ...currentRoomState.gameState.board.environment,
-        ...currentRoomState.gameState.lootPool,
-    ];
-    const cardData = allCards.find(c => c && c.id === cardId);
+    let cardData;
+    if (cardId === 'unarmed') {
+        cardData = { 
+            id: 'unarmed', name: 'Unarmed Strike', type: 'Weapon', apCost: 1, 
+            effect: { 
+                dice: '1d4', 
+                description: 'A basic melee attack that does not require a weapon. The damage bonus from Strength still applies.' 
+            } 
+        };
+    } else {
+        const allCards = [
+            ...Object.values(currentRoomState.players).flatMap(p => [...p.hand, ...Object.values(p.equipment)]),
+            ...currentRoomState.gameState.board.monsters,
+            ...currentRoomState.gameState.board.environment,
+            ...currentRoomState.gameState.lootPool,
+        ];
+        cardData = allCards.find(c => c && c.id === cardId);
+    }
+
     if (!cardData) {
         console.error("Card data not found for inspector:", cardId);
         return;
     }
 
     const modal = get('card-inspector-modal');
-    const contentContainer = get('card-inspector-content');
+    const viewContainer = get('card-inspector-view-container');
     
-    // Create a larger version of the card for inspection
-    const inspectorCard = createCardElement(cardData);
-    inspectorCard.style.width = '300px';
-    inspectorCard.style.height = '420px';
-    inspectorCard.style.fontSize = '1.2rem';
+    const detailedView = createDetailedCardView(cardData);
 
-    // The close button is already in the HTML, we just need to add the card.
-    contentContainer.innerHTML = ''; // Clear previous
-    const closeBtn = document.createElement('button');
-    closeBtn.id = 'card-inspector-close-btn';
-    closeBtn.className = 'btn-icon card-inspector-close-btn';
-    closeBtn.setAttribute('aria-label', 'Close Inspector');
-    closeBtn.innerHTML = `<span class="material-symbols-outlined">close</span>`;
-    
-    contentContainer.appendChild(closeBtn);
-    contentContainer.appendChild(inspectorCard);
+    viewContainer.innerHTML = '';
+    viewContainer.appendChild(detailedView);
 
     modal.classList.remove('hidden');
 }
@@ -1628,6 +1815,52 @@ function showSkillChallengeModal(stage, challengeName) {
      get('skill-challenge-title').textContent = challengeName || "A New Challenge!";
      get('skill-challenge-description').textContent = stage.description;
      modal.classList.remove('hidden');
+}
+
+function showLevelUpModal({ level, class: className, currentStats }) {
+    const modal = get('level-up-modal');
+    const title = get('level-up-title');
+    const description = get('level-up-description');
+    const choicesContainer = get('level-up-stat-choices');
+    const confirmBtn = get('level-up-confirm-btn');
+
+    title.textContent = `Level ${level}!`;
+    description.textContent = `You have grown stronger! As a ${className}, choose a stat to permanently increase for this run.`;
+    choicesContainer.innerHTML = '';
+    confirmBtn.disabled = true;
+    clientState.selectedLevelUpStat = null;
+
+    const coreStats = ['str', 'dex', 'con', 'int', 'wis', 'cha'];
+    const statIconMap = {
+        str: 'fitness_center', dex: 'sprint', con: 'shield_person',
+        int: 'school', wis: 'self_improvement', cha: 'star'
+    };
+
+    coreStats.forEach(stat => {
+        const choiceEl = document.createElement('div');
+        choiceEl.className = 'level-up-stat-choice';
+        choiceEl.dataset.stat = stat;
+        const currentVal = currentRoomState.players[myId].stats[stat] || 0;
+
+        choiceEl.innerHTML = `
+            <span class="material-symbols-outlined" style="color:var(--stat-color-${stat})">${statIconMap[stat]}</span>
+            <div class="level-up-stat-info">
+                <div class="level-up-stat-name">${stat.toUpperCase()}</div>
+                <div class="level-up-stat-value">${currentVal} &rarr; ${currentVal + 1}</div>
+            </div>
+        `;
+        
+        choiceEl.addEventListener('click', () => {
+            choicesContainer.querySelectorAll('.level-up-stat-choice').forEach(el => el.classList.remove('selected'));
+            choiceEl.classList.add('selected');
+            clientState.selectedLevelUpStat = stat;
+            confirmBtn.disabled = false;
+        });
+
+        choicesContainer.appendChild(choiceEl);
+    });
+
+    modal.classList.remove('hidden');
 }
 
 
@@ -1723,10 +1956,10 @@ const helpContent = [
             </ul>`
     },
      {
-        icon: 'info',
+        icon: 'search',
         title: 'Card Details',
         content: `
-            <p>Confused about what a card does? Click the small <span class="material-symbols-outlined help-icon">info</span> icon in the top-right corner of any card to open the Card Inspector. This will show you a larger version with a full description of its abilities and effects.</p>`
+            <p>Confused about what a card does? Click the small <span class="material-symbols-outlined help-icon">search</span> icon in the top-right corner of any card to open the Card Inspector. This will show you a detailed breakdown of all its stats and abilities.</p>`
     },
     {
         icon: 'trending_up',
@@ -1754,169 +1987,151 @@ const helpContent = [
 function renderLegacyScreen(activeClass = clientState.activeLegacyClassTab) {
     get('legacy-xp-total').textContent = accountManager.data.xp;
     
-    const tabsContainer = get('legacy-class-tabs');
-    const upgradesContainer = get('account-upgrades-grid');
-    const classes = ['Barbarian', 'Cleric', 'Mage', 'Ranger', 'Rogue', 'Warrior'];
+    const navContainer = get('legacy-class-nav');
+    const contentContainer = get('legacy-class-content');
+    if (!navContainer || !contentContainer) return;
 
-    tabsContainer.innerHTML = '';
-    upgradesContainer.innerHTML = '';
+    const classToShow = activeClass || clientState.activeLegacyClassTab;
+
+    // --- Render Navigation ---
+    const classIconMap = {
+        Barbarian: 'stadium', Cleric: 'ecg_heart', Mage: 'auto_awesome',
+        Ranger: 'forest', Rogue: 'footprints', Warrior: 'swords'
+    };
+
+    navContainer.innerHTML = Object.keys(staticClassData).map(className => `
+        <button class="legacy-nav-item ${className === classToShow ? 'active' : ''}" data-class-name="${className}">
+            <span class="material-symbols-outlined legacy-nav-icon">${classIconMap[className] || 'shield'}</span>
+            ${className}
+        </button>
+    `).join('');
     
-    // Render tabs
-    classes.forEach(className => {
-        const tabBtn = document.createElement('button');
-        tabBtn.className = 'tab-btn';
-        tabBtn.dataset.className = className;
-        tabBtn.textContent = className;
-        if (className === activeClass) {
-            tabBtn.classList.add('active');
-        }
-        tabsContainer.appendChild(tabBtn);
-    });
+    // --- Render Content Page ---
+    const classData = staticClassData[classToShow];
+    if (!classData) {
+        contentContainer.innerHTML = `<p>Select a class to view its legacy.</p>`;
+        return;
+    }
+    
+    contentContainer.innerHTML = ''; // Clear previous content
+    const header = document.createElement('div');
+    header.className = 'legacy-class-page-header';
+    header.innerHTML = `<h3 class="legacy-class-title">${classToShow}</h3>`;
+    contentContainer.appendChild(header);
 
-    // Render upgrades for the active class
-    const stats = ['str', 'dex', 'con', 'int', 'wis', 'cha'];
-    stats.forEach(stat => {
-        const currentLevel = accountManager.data.upgrades[activeClass]?.[stat] || 0;
-        const cost = accountManager.getUpgradeCost(activeClass, stat);
+    const upgradesGrid = document.createElement('div');
+    upgradesGrid.className = 'account-upgrades-grid';
 
-        const btn = document.createElement('button');
-        btn.className = 'btn btn-secondary account-upgrade-btn';
-        btn.dataset.className = activeClass;
-        btn.dataset.stat = stat;
-        btn.disabled = accountManager.data.xp < cost;
-        btn.innerHTML = `
-            +1 ${stat.toUpperCase()} 
-            <span class="upgrade-level">(Current: +${currentLevel})</span>
-            <span class="upgrade-cost">Cost: ${cost} XP</span>
+    Object.entries(classData.stats).forEach(([stat, baseValue]) => {
+        const currentLevel = accountManager.data.upgrades[classToShow]?.[stat] || 0;
+        const cost = accountManager.getUpgradeCost(classToShow, stat);
+        const canAfford = accountManager.data.xp >= cost;
+        
+        const upgradeCard = document.createElement('div');
+        upgradeCard.className = 'upgrade-card';
+        upgradeCard.innerHTML = `
+            <div class="upgrade-stat-name">${stat.toUpperCase()}</div>
+            <div class="upgrade-stat-value">${baseValue + currentLevel}</div>
+            <div class="upgrade-level">Current Bonus: +${currentLevel}</div>
+            <button class="btn btn-sm account-upgrade-btn" data-class-name="${classToShow}" data-stat="${stat}" ${!canAfford ? 'disabled' : ''}>
+                Upgrade (+1)
+                <div class="upgrade-cost">Cost: ${cost} XP</div>
+            </button>
         `;
-        upgradesContainer.appendChild(btn);
+        upgradesGrid.appendChild(upgradeCard);
     });
+    
+    contentContainer.appendChild(upgradesGrid);
 }
 
 
 // --- 5. DICE ROLLING LOGIC ---
-function showDiceRollModal({ rollerId, title, description, dice, bonus, targetAC, hasAdvantage, relevantItemName, onConfirm }) {
-    if(clientState.rollResponseTimeout) clearTimeout(clientState.rollResponseTimeout);
+function createDieSVG(sides, value = '') {
+    const svgNS = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute('viewBox', '0 0 100 100');
+    svg.classList.add('die-svg');
+    const shape = document.createElementNS(svgNS, "rect");
+    shape.setAttribute('x', '10'); shape.setAttribute('y', '10');
+    shape.setAttribute('width', '80'); shape.setAttribute('height', '80');
+    shape.setAttribute('rx', '15');
+    shape.classList.add('die-shape');
+    svg.appendChild(shape);
+    const text = document.createElementNS(svgNS, "text");
+    text.setAttribute('x', '50%'); text.setAttribute('y', '50%');
+    text.setAttribute('text-anchor', 'middle');
+    text.classList.add('die-text'); text.textContent = value;
+    svg.appendChild(text);
+    const sidesText = document.createElementNS(svgNS, "text");
+    sidesText.setAttribute('x', '50%'); sidesText.setAttribute('y', '85%');
+    sidesText.setAttribute('text-anchor', 'middle');
+    sidesText.classList.add('die-sides-text'); sidesText.textContent = `d${sides}`;
+    svg.appendChild(sidesText);
+    return svg;
+}
 
-    const isMyRoll = myId === rollerId;
-    clientState.currentRollData = { dice, bonus, targetAC, onConfirm, hasAdvantage, relevantItemName };
-
-    get('dice-roll-title').textContent = title;
-    get('dice-roll-description').textContent = description || '';
+function showDiceRollModal(data) {
+    const modal = get('dice-roll-modal');
+    clientState.currentRollData = data;
+    
+    let titleText = data.title || 'Roll the Dice';
+    if (data.sequenceInfo) {
+        titleText += ` (Roll ${data.sequenceInfo.current} of ${data.sequenceInfo.total})`;
+    }
+    get('dice-roll-title').textContent = titleText;
+    get('dice-roll-description').textContent = data.description || '';
+    
+    const diceContainer = get('dice-display-container');
+    diceContainer.innerHTML = '';
+    const dieSVG = createDieSVG(parseInt(data.dice.substring(1)), '?');
+    diceContainer.appendChild(dieSVG);
     
     get('dice-roll-result-container').classList.add('hidden');
-    get('dice-roll-damage-line').textContent = ''; // Clear previous damage line
     
     const confirmBtn = get('dice-roll-confirm-btn');
-    confirmBtn.disabled = !isMyRoll;
-    confirmBtn.textContent = isMyRoll ? 'Roll Dice' : 'Waiting for Roll...';
     confirmBtn.classList.remove('hidden');
-
+    confirmBtn.disabled = false;
+    
     get('dice-roll-close-btn').classList.add('hidden');
-    
-    const diceDisplay = get('dice-display-container');
-    const sides = dice.split('d')[1];
-    diceDisplay.innerHTML = `
-        <svg class="die-svg" viewBox="0 0 100 100">
-            <rect class="die-shape" x="10" y="10" width="80" height="80" rx="10"/>
-            <text x="50" y="55" text-anchor="middle" class="die-text">?_</text>
-            <text x="50" y="80" text-anchor="middle" class="die-sides-text">d${sides}</text>
-        </svg>
-    `;
-    
-    get('dice-roll-modal').classList.remove('hidden');
-
-    if (isMyRoll) {
-        clientState.rollResponseTimeout = setTimeout(() => {
-            if (!get('dice-roll-modal').classList.contains('hidden')) {
-                handleDiceRoll(); // Auto-roll if the user doesn't click
-            }
-        }, 10000); // 10 seconds
-    }
+    modal.classList.remove('hidden');
 }
 
 function handleDiceRoll() {
-    if(clientState.rollResponseTimeout) clearTimeout(clientState.rollResponseTimeout);
+    const data = clientState.currentRollData;
+    if (!data) return;
     
-    const { onConfirm } = clientState.currentRollData;
-    onConfirm(); // This will emit the event to the server to do the actual roll.
-
     const confirmBtn = get('dice-roll-confirm-btn');
     confirmBtn.disabled = true;
-    confirmBtn.textContent = "Rolling...";
-
-    const dieSVG = document.querySelector('#dice-display-container .die-svg');
-    const dieText = document.querySelector('#dice-display-container .die-text');
+    
+    const diceContainer = get('dice-display-container');
+    const dieSVG = diceContainer.querySelector('.die-svg');
+    const dieText = dieSVG.querySelector('.die-text');
     dieSVG.classList.add('rolling');
-
-    if (clientState.diceAnimationInterval) clearInterval(clientState.diceAnimationInterval);
+    
+    let rollCount = 0;
     clientState.diceAnimationInterval = setInterval(() => {
-        dieText.textContent = Math.ceil(Math.random() * 20);
-    }, 50);
+        dieText.textContent = Math.floor(Math.random() * parseInt(data.dice.substring(1))) + 1;
+        rollCount++;
+        if (rollCount > 15) {
+            clearInterval(clientState.diceAnimationInterval);
+            dieSVG.classList.remove('rolling');
+            
+            // Now that animation is done, emit the action to the server.
+            socket.emit('playerAction', {
+                action: data.action,
+                weaponId: data.weaponId,
+                targetId: data.targetId,
+                hasAdvantage: data.hasAdvantage,
+            });
+
+            // Set a timeout to prevent getting stuck if server doesn't respond.
+            clientState.rollResponseTimeout = setTimeout(() => {
+                showToast('Server did not respond to roll.', 'error');
+                get('dice-roll-modal').classList.add('hidden');
+            }, 5000);
+        }
+    }, 100);
 }
-
-function displayDiceRollResult(payload) {
-    if (clientState.diceAnimationInterval) clearInterval(clientState.diceAnimationInterval);
-    if(clientState.rollResponseTimeout) clearTimeout(clientState.rollResponseTimeout);
-
-    const dieSVG = document.querySelector('#dice-display-container .die-svg');
-    const dieText = document.querySelector('#dice-display-container .die-text');
-    
-    dieSVG.classList.remove('rolling');
-    dieSVG.classList.add('result-glow');
-    dieText.textContent = payload.roll;
-
-    const resultContainer = get('dice-roll-result-container');
-    const resultLine = get('dice-roll-result-line');
-    const resultDetails = get('dice-roll-details');
-    
-    resultLine.textContent = payload.outcome;
-    resultLine.className = `result-line ${payload.outcome.toLowerCase()}`;
-    resultDetails.textContent = `(Roll: ${payload.roll} + Bonus: ${payload.bonus} = ${payload.total} vs Target: ${payload.targetAC})`;
-    
-    get('dice-roll-damage-line').textContent = ''; // Clear the old damage line
-    resultContainer.classList.remove('hidden');
-    get('dice-roll-confirm-btn').classList.add('hidden');
-    get('dice-roll-close-btn').classList.remove('hidden');
-
-    if (clientState.rollModalCloseTimeout) clearTimeout(clientState.rollModalCloseTimeout);
-    clientState.rollModalCloseTimeout = setTimeout(() => {
-        get('dice-roll-modal').classList.add('hidden');
-    }, 5000); // Increased timeout for better pacing
-}
-
-// NEW: A dedicated function to display the result of a damage roll.
-function displayDamageResult(payload) {
-    if (clientState.diceAnimationInterval) clearInterval(clientState.diceAnimationInterval);
-    if(clientState.rollResponseTimeout) clearTimeout(clientState.rollResponseTimeout);
-
-    const dieSVG = document.querySelector('#dice-display-container .die-svg');
-    const dieText = document.querySelector('#dice-display-container .die-text');
-    
-    dieSVG.classList.remove('rolling');
-    dieSVG.classList.add('result-glow');
-    dieText.textContent = payload.damageRoll;
-
-    const resultContainer = get('dice-roll-result-container');
-    const resultLine = get('dice-roll-result-line');
-    const resultDetails = get('dice-roll-details');
-    
-    resultLine.textContent = `Dealt ${payload.totalDamage} Damage!`;
-    resultLine.className = `result-line damage`;
-    resultDetails.textContent = `(Roll: ${payload.damageRoll} + Bonus: ${payload.damageBonus} = ${payload.totalDamage})${payload.wasDefeated ? ' - Target Defeated!' : ''}`;
-    
-    get('dice-roll-damage-line').textContent = ''; 
-
-    resultContainer.classList.remove('hidden');
-    get('dice-roll-confirm-btn').classList.add('hidden');
-    get('dice-roll-close-btn').classList.remove('hidden');
-
-    if (clientState.rollModalCloseTimeout) clearTimeout(clientState.rollModalCloseTimeout);
-    clientState.rollModalCloseTimeout = setTimeout(() => {
-        get('dice-roll-modal').classList.add('hidden');
-    }, 5000);
-}
-
 
 // --- 6. SOCKET.IO EVENT HANDLERS ---
 socket.on('connect', () => {
@@ -1973,87 +2188,128 @@ socket.on('promptIndividualDiscovery', ({ newCard }) => {
     showDiscoveryModal({ newCard });
 });
 
-// SPECTATOR CHANGE: Listen for room-wide roll prompts
+socket.on('levelUpPrompt', showLevelUpModal);
+
+socket.on('accountXpGained', ({ amount }) => {
+    accountManager.addXp(amount);
+});
+
 socket.on('promptAttackRoll', (data) => {
-    showDiceRollModal({
-        ...data,
-        onConfirm: () => socket.emit('playerAction', {
-            action: 'resolveAttackRoll',
-            weaponId: data.weaponId,
-            targetId: data.targetId
-        })
-    });
-});
-
-socket.on('promptDiscoveryRoll', (data) => {
-     showDiceRollModal({
-        ...data,
-        bonus: 0,
-        targetAC: 'N/A',
-        onConfirm: () => socket.emit('playerAction', { action: 'resolveDiscoveryRoll' })
-    });
-});
-
-socket.on('discoveryRollResolved', (payload) => {
-    if (get('dice-roll-modal').classList.contains('hidden')) return;
-    payload.outcome = `${payload.rollerName} rolled a ${payload.roll}!`;
-    payload.targetAC = 'N/A';
-    payload.bonus = 0;
-    payload.total = payload.roll;
-    displayDiceRollResult(payload);
-});
-
-
-socket.on('promptSkillCheckRoll', (data) => {
-    showDiceRollModal({
-        ...data,
-        onConfirm: () => socket.emit('playerAction', {
-            action: 'resolveSkillCheckRoll',
-            hasAdvantage: data.hasAdvantage,
-            relevantItemName: data.relevantItemName,
-            interactionData: data.interactionData
-        })
-    });
-});
-
-socket.on('attackResolved', (payload) => {
-    if (!get('dice-roll-modal').classList.contains('hidden')) {
-        displayDiceRollResult(payload);
+    if (data.rollerId === myId) {
+        showDiceRollModal({ ...data, action: 'resolveAttackRoll' });
     }
 });
 
-socket.on('promptDamageRoll', (data) => {
-    const delay = myId === data.rollerId ? 1500 : 0;
-    setTimeout(() => {
-        showDiceRollModal({
-            ...data,
-            targetAC: 'N/A',
-            onConfirm: () => socket.emit('playerAction', {
-                action: 'resolveDamageRoll',
-                weaponId: data.weaponId,
-                targetId: data.targetId
-            })
-        });
-    }, delay);
-});
+socket.on('attackResolved', (data) => {
+    if (clientState.rollResponseTimeout) clearTimeout(clientState.rollResponseTimeout);
+    if (data.rollerId === myId) {
+        const modal = get('dice-roll-modal');
+        if (modal.classList.contains('hidden')) return;
 
-socket.on('damageResolved', (payload) => {
-    if (!get('dice-roll-modal').classList.contains('hidden')) {
-        displayDamageResult(payload);
+        const dieSVG = modal.querySelector('.die-svg');
+        dieSVG.classList.remove('rolling');
+        dieSVG.querySelector('.die-text').textContent = data.roll;
+        dieSVG.classList.add('result-glow');
+
+        get('dice-roll-result-line').className = `result-line ${data.outcome.toLowerCase()}`;
+        get('dice-roll-result-line').textContent = `${data.outcome}!`;
+        get('dice-roll-details').textContent = `${data.roll} (roll) + ${data.bonus} (bonus) = ${data.total} vs AC ${data.targetAC}`;
+        
+        get('dice-roll-result-container').classList.remove('hidden');
+        get('dice-roll-confirm-btn').classList.add('hidden');
+        
+        if (data.outcome === 'Miss') {
+            get('dice-roll-close-btn').classList.remove('hidden');
+            clientState.rollModalCloseTimeout = setTimeout(() => modal.classList.add('hidden'), 2000);
+        }
     }
 });
 
-socket.on('skillCheckResolved', (payload) => {
-     if (!get('dice-roll-modal').classList.contains('hidden')) {
-        displayDiceRollResult(payload);
+socket.on('promptDiceSequenceRoll', (data) => {
+    if (data.rollerId === myId) {
+        showDiceRollModal({ ...data, action: 'resolveDiceSequenceRoll' });
+    }
+});
+
+socket.on('diceSequenceRollResult', (data) => {
+    // BUG FIX: Clear the response timeout to prevent a race condition where the
+    // timeout fires before the final 'damageResolved' event arrives.
+    if (clientState.rollResponseTimeout) clearTimeout(clientState.rollResponseTimeout);
+
+    if (data.rollerId === myId) {
+        const modal = get('dice-roll-modal');
+        if (modal.classList.contains('hidden')) return;
+
+        const dieSVG = modal.querySelector('.die-svg');
+        const dieText = dieSVG.querySelector('.die-text');
+        
+        dieSVG.classList.remove('rolling');
+        dieText.textContent = data.rollValue;
+        
+        // UX IMPROVEMENT: Show the intermediate roll result clearly in the result area.
+        get('dice-roll-result-line').className = 'result-line'; // Use a neutral color
+        get('dice-roll-result-line').textContent = `Rolled a ${data.rollValue}`;
+        get('dice-roll-details').textContent = `(Roll ${data.sequenceInfo.current} of ${data.sequenceInfo.total})`;
+        get('dice-roll-result-container').classList.remove('hidden');
+
+        get('dice-roll-description').textContent = 'Waiting for next action...';
+        get('dice-roll-confirm-btn').classList.add('hidden'); // Hide button until the next prompt from the server arrives
+    }
+});
+
+socket.on('damageResolved', (data) => {
+    if (clientState.rollResponseTimeout) clearTimeout(clientState.rollResponseTimeout);
+    if (data.rollerId === myId) {
+        const modal = get('dice-roll-modal');
+        if (modal.classList.contains('hidden')) return;
+
+        // Final, authoritative update for the damage total
+        get('dice-roll-result-line').className = 'result-line damage';
+        get('dice-roll-result-line').textContent = `${data.totalDamage} Damage!`;
+        get('dice-roll-details').textContent = `Rolls: [${data.rolls.join(', ')}] + Bonus: ${data.damageBonus} = ${data.totalDamage}`;
+        get('dice-roll-result-container').classList.remove('hidden'); // Ensure it's visible
+
+        get('dice-roll-description').textContent = data.wasDefeated ? 'Target was defeated!' : 'Damage dealt!';
+        
+        get('dice-roll-confirm-btn').classList.add('hidden');
+        get('dice-roll-close-btn').classList.remove('hidden');
+        clientState.rollModalCloseTimeout = setTimeout(() => modal.classList.add('hidden'), 4000); // Slightly longer delay
+    }
+});
+
+socket.on('skillCheckResolved', (data) => {
+    if (data.rollerId === myId) {
+        // This can re-use the attack resolved logic as it's a similar display
+        socket.emit('attackResolved', data);
+    }
+});
+
+socket.on('statusSaveResolved', (data) => {
+    if (data.rollerId === myId) {
+        socket.emit('attackResolved', data);
+    }
+});
+
+socket.on('cardEffectRollResolved', (data) => {
+    if (data.rollerId === myId) {
+        // This is similar to damage, but with different text
+        const modal = get('dice-roll-modal');
+        if (modal.classList.contains('hidden')) return;
+        
+        get('dice-roll-result-line').className = `result-line ${data.effectType === 'heal' ? 'success' : 'damage'}`;
+        get('dice-roll-result-line').textContent = `${data.effectType === 'heal' ? 'Healed' : 'Dealt'} ${data.totalValue} ${data.effectType === 'heal' ? 'HP' : 'Damage'}!`;
+        get('dice-roll-details').textContent = `Rolls: [${data.rolls.join(', ')}] + Bonus: ${data.bonus} = ${data.totalValue}`;
+
+        get('dice-roll-confirm-btn').classList.add('hidden');
+        get('dice-roll-close-btn').classList.remove('hidden');
+        clientState.rollModalCloseTimeout = setTimeout(() => modal.classList.add('hidden'), 3000);
     }
 });
 
 socket.on('diceRollError', () => {
-    showToast("There was an error processing your roll. Please try again.", "error");
-    if(!get('dice-roll-modal').classList.contains('hidden')){
-        get('dice-roll-modal').classList.add('hidden');
-    }
+    if(clientState.rollResponseTimeout) clearTimeout(clientState.rollResponseTimeout);
+    get('dice-roll-modal').classList.add('hidden');
+    showToast('There was an error with the roll.', 'error');
 });
 
 // Voice Chat Signaling

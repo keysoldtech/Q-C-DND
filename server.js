@@ -1,4 +1,3 @@
-
 // This file is the main Node.js server for the Quest & Chronicle application.
 // It uses Express to serve the static frontend files (HTML, CSS, JS) from the 'public' directory
 // and uses Socket.IO for real-time, event-based communication to manage the multiplayer game logic.
@@ -114,17 +113,41 @@ class GameManager {
         return `card-${this.cardIdCounter}`;
     }
     
-    rollDice(diceString) {
-        if (!diceString || typeof diceString !== 'string') return 0;
-        if (!diceString.includes('d')) {
-            const val = Number(diceString);
-            return isNaN(val) ? 0 : val;
+    parseDiceString(diceString) {
+        if (!diceString || typeof diceString !== 'string') return { dice: [], bonus: 0 };
+        const dice = [];
+        let bonus = 0;
+        const parts = diceString.split('+');
+        for (const part of parts) {
+            const trimmed = part.trim().toLowerCase();
+            if (trimmed.includes('d')) {
+                const [countStr, sidesStr] = trimmed.split('d');
+                const count = parseInt(countStr, 10) || 1; // Default to 1 die if not specified (e.g., "d6")
+                const sides = parseInt(sidesStr, 10);
+                if (!isNaN(sides)) {
+                    for (let i = 0; i < count; i++) {
+                        dice.push(`d${sides}`);
+                    }
+                }
+            } else {
+                bonus += parseInt(trimmed, 10) || 0;
+            }
         }
-        const [count, sides] = diceString.toLowerCase().split('d').map(Number);
-        if (isNaN(count) || isNaN(sides)) return 0;
-        let total = 0;
-        for (let i = 0; i < count; i++) {
-            total += Math.floor(Math.random() * sides) + 1;
+        return { dice, bonus };
+    }
+
+    rollDie(dieString) { // e.g., 'd6', 'd20'
+        if (!dieString || !dieString.startsWith('d')) return 0;
+        const sides = parseInt(dieString.substring(1), 10);
+        if (isNaN(sides)) return 0;
+        return Math.floor(Math.random() * sides) + 1;
+    }
+
+    rollDice(diceString) { // For quick, non-interactive rolls
+        const parsed = this.parseDiceString(diceString);
+        let total = parsed.bonus;
+        for (const die of parsed.dice) {
+            total += this.rollDie(die);
         }
         return total;
     }
@@ -139,8 +162,11 @@ class GameManager {
             isNpc,
             level: 1,
             xp: 0,
-            xpToNextLevel: 10,
+            runXp: 0, // Total XP for this run
+            xpToNextLevel: 100, // Increased starting XP threshold
+            enemiesDefeated: 0,
             accountUpgrades, // Store persistent upgrades
+            inRunStatBonuses: { str: 0, dex: 0, con: 0, int: 0, wis: 0, cha: 0 },
             isDowned: false,
             disconnected: false,
             hasTakenFirstTurn: false, // For new player tutorial
@@ -148,7 +174,7 @@ class GameManager {
             replacementTimer: null,
             role: null,
             class: null,
-            stats: { maxHp: 0, currentHp: 0, damageBonus: 0, shieldBonus: 0, ap: 0, maxAP: 0, shieldHp: 0, str: 0, dex: 0, con: 0, int: 0, wis: 0, cha: 0 },
+            stats: { maxHp: 0, currentHp: 0, damageBonus: 0, shieldBonus: 0, ap: 0, maxAP: 0, shieldHp: 0, str: 0, dex: 0, con: 0, int: 0, wis: 0, cha: 0, spellPower: 0, healingPower: 0 },
             baseStats: {},
             statBonuses: {},
             currentAp: 0,
@@ -158,7 +184,7 @@ class GameManager {
             usedAbilityThisTurn: false,
             isResolvingDiscovery: false,
             discoveryItem: null,
-            pendingAttack: null, // ROBUSTNESS: Store attack context
+            pendingAction: null,
         };
     }
 
@@ -181,6 +207,7 @@ class GameManager {
                 gameMode: gameMode || 'Beginner',
                 winner: null,
                 runScore: 0,
+                enemiesDefeatedThisRun: 0,
                 decks: {},
                 discardPiles: { item: [], spell: [], weapon: [], armor: [], worldEvent: [], environmental: [], partyEvent: [] },
                 turnOrder: [],
@@ -243,7 +270,6 @@ class GameManager {
     // --- 3.3. Game Lifecycle ---
     startGame(socket) {
         const room = this.findRoomBySocket(socket);
-        // CRITICAL FIX: Add guard to prevent function from running more than once.
         if (!room || socket.id !== room.hostId || room.gameState.phase === 'started') {
             return;
         }
@@ -255,40 +281,41 @@ class GameManager {
 
         this.initializeDecks(room);
 
-        // REFACTORED LOOP: Initialize each player fully in a single pass.
+        // Initialize each player fully, calculate stats first for initiative.
         Object.values(room.players).forEach(p => {
-            // Explorers get a starting loadout.
+            p.stats = this.calculatePlayerStats(p, room.gameState.partyHope);
             if (p.role === 'Explorer') {
                 this.dealStartingLoadout(room, p);
             }
-            // Everyone (including the DM) gets their stats finalized.
+        });
+
+        // Recalculate stats after handing out items.
+        Object.values(room.players).forEach(p => {
             p.stats = this.calculatePlayerStats(p, room.gameState.partyHope);
             p.stats.currentHp = p.stats.maxHp;
             p.currentAp = p.stats.maxAP;
         });
 
-        // --- Turn Order Logic ---
+        // --- Turn Order Logic (Initiative) ---
         const dmId = 'npc-dm';
-        const hostId = room.hostId;
-        const otherExplorerIds = Object.keys(room.players).filter(id => 
-            room.players[id].role === 'Explorer' && id !== hostId
-        );
-        room.gameState.turnOrder = [dmId, hostId, ...shuffle(otherExplorerIds)];
+        const explorers = Object.values(room.players).filter(p => p.role === 'Explorer');
+        explorers.sort((a, b) => b.stats.dex - a.stats.dex); // Highest DEX goes first
+        room.gameState.turnOrder = [dmId, ...explorers.map(p => p.id)];
         
         room.gameState.currentPlayerIndex = -1;
         room.gameState.phase = 'started';
         room.gameState.turnCount = 0;
 
         // Start the first turn sequence
-        this.endCurrentTurn(room.id);
+        this.moveToNextTurn(room);
     }
-
+    
     chooseClass(socket, { classId }) {
         const room = this.findRoomBySocket(socket);
         const player = room?.players[socket.id];
         if (!room || !player || player.class || room.gameState.phase !== 'class_selection') return;
 
-        this.assignClassToPlayer(player, classId, room.gameState.partyHope);
+        this.assignClassToPlayer(player, classId);
         this.emitGameState(room.id);
     }
     
@@ -308,7 +335,7 @@ class GameManager {
             const npc = this.createPlayerObject(npcId, name, true);
             npc.role = 'Explorer';
             const randomClassId = availableClasses[Math.floor(Math.random() * availableClasses.length)];
-            this.assignClassToPlayer(npc, randomClassId, room.gameState.partyHope);
+            this.assignClassToPlayer(npc, randomClassId);
             room.players[npc.id] = npc;
         }
     }
@@ -452,20 +479,25 @@ class GameManager {
     }
 
     // --- 3.4. Player Setup ---
-    assignClassToPlayer(player, classId, partyHope) {
+    assignClassToPlayer(player, classId) {
         const classData = gameData.classes[classId];
         if (!classData || !player) return;
         player.class = classId;
-        player.stats = this.calculatePlayerStats(player, partyHope);
+        player.stats = this.calculatePlayerStats(player, 5); // Start with neutral hope
     }
     
-    /**
-     * Recalculates all of a player's stats from scratch.
-     * This is the single source of truth for player stats, called whenever equipment or status effects change.
-     * Order of operations: Class Base Stats -> Account Upgrades -> Equipment Bonuses -> Status Effect Bonuses -> Hope Bonuses.
-     */
+    _modifyPartyHope(room, amount) {
+        const currentHope = room.gameState.partyHope;
+        const newHope = Math.max(0, Math.min(10, currentHope + amount));
+        if (newHope !== currentHope) {
+            room.gameState.partyHope = newHope;
+            let logText = amount > 0 ? `The party's hope swells!` : `A wave of despair washes over the party.`;
+            room.chatLog.push({ type: 'system', text: logText, timestamp: Date.now() });
+        }
+    }
+
     calculatePlayerStats(player, partyHope) {
-        const initialStats = { maxHp: 0, currentHp: player.stats.currentHp || 0, damageBonus: 0, shieldBonus: 0, ap: 0, maxAP: 0, shieldHp: player.stats.shieldHp || 0, str: 0, dex: 0, con: 0, int: 0, wis: 0, cha: 0, hitBonus: 0 };
+        const initialStats = { maxHp: 0, currentHp: player.stats.currentHp || 0, damageBonus: 0, shieldBonus: 0, ap: 0, maxAP: 0, shieldHp: player.stats.shieldHp || 0, str: 0, dex: 0, con: 0, int: 0, wis: 0, cha: 0, hitBonus: 0, spellPower: 0, healingPower: 0 };
         if (!player.class) {
             player.baseStats = {};
             player.statBonuses = {};
@@ -475,16 +507,14 @@ class GameManager {
         const classData = gameData.classes[player.class];
         const baseStats = { ...classData.stats, maxHp: classData.baseHp, damageBonus: classData.baseDamageBonus, shieldBonus: classData.baseShieldBonus, ap: classData.baseAP, hitBonus: 0 };
         
-        // 1. Apply persistent account upgrades to base stats
         const accountBonuses = player.accountUpgrades?.[player.class] || {};
         Object.keys(accountBonuses).forEach(stat => {
             baseStats[stat] = (baseStats[stat] || 0) + accountBonuses[stat];
         });
-        player.baseStats = baseStats;
+        player.baseStats = { ...baseStats };
     
         const bonuses = { maxHp: 0, damageBonus: 0, shieldBonus: 0, ap: 0, str: 0, dex: 0, con: 0, int: 0, wis: 0, cha: 0, hitBonus: 0 };
     
-        // 2. Add bonuses from equipped items
         for (const item of Object.values(player.equipment)) {
             if (item?.effect?.bonuses) {
                 Object.keys(item.effect.bonuses).forEach(key => {
@@ -493,7 +523,6 @@ class GameManager {
             }
         }
         
-        // 3. Add bonuses from active status effects
         for (const effect of player.statusEffects) {
             if (effect.bonuses) {
                 Object.keys(effect.bonuses).forEach(key => {
@@ -501,19 +530,26 @@ class GameManager {
                 });
             }
         }
-        player.statBonuses = bonuses;
+        player.statBonuses = { ...bonuses };
     
-        // 4. Sum base stats and all bonuses for the final stats
         const totalStats = {};
-        const allStatKeys = new Set([...Object.keys(baseStats), ...Object.keys(bonuses)]);
+        const allStatKeys = new Set([...Object.keys(baseStats), ...Object.keys(bonuses), ...Object.keys(player.inRunStatBonuses)]);
         
         allStatKeys.forEach(key => {
-            totalStats[key] = (baseStats[key] || 0) + (bonuses[key] || 0);
+            totalStats[key] = (baseStats[key] || 0) + (bonuses[key] || 0) + (player.inRunStatBonuses[key] || 0);
         });
 
-        // 5. Apply Party Hope bonus/penalty
-        if (partyHope >= 9) totalStats.hitBonus += 1; // Inspired
-        else if (partyHope <= 2) totalStats.hitBonus -= 1; // Despairing
+        // --- NEW STAT MECHANICS ---
+        const primaryStatValue = totalStats[classData.primaryStat] || 0;
+        totalStats.maxHp = baseStats.maxHp + bonuses.maxHp + (totalStats.con * 2 * player.level);
+        totalStats.hitBonus = baseStats.hitBonus + bonuses.hitBonus + primaryStatValue;
+        totalStats.damageBonus = baseStats.damageBonus + bonuses.damageBonus + totalStats.str;
+        totalStats.shieldBonus = baseStats.shieldBonus + bonuses.shieldBonus + totalStats.dex;
+        totalStats.spellPower = totalStats.int;
+        totalStats.healingPower = totalStats.wis;
+        
+        if (partyHope >= 9) totalStats.hitBonus += 1;
+        else if (partyHope <= 2) totalStats.hitBonus -= 1;
     
         totalStats.maxAP = totalStats.ap;
         totalStats.currentHp = player.stats.currentHp > 0 ? Math.min(player.stats.currentHp, totalStats.maxHp) : totalStats.maxHp;
@@ -540,7 +576,6 @@ class GameManager {
         player.equipment[itemType] = player.hand.splice(cardIndex, 1)[0];
     
         if (currentlyEquipped) {
-            // BEST PRACTICE: Don't discard, return to hand.
             this._giveCardToPlayer(room, player, currentlyEquipped);
         }
     
@@ -565,76 +600,119 @@ class GameManager {
     }
     
     _addXpToPlayer(room, player, xpAmount) {
-        if (!player || xpAmount <= 0) return;
-        player.xp += xpAmount;
-        room.chatLog.push({ type: 'system-good', text: `${player.name} gained ${xpAmount} XP!`, timestamp: Date.now() });
+        if (!player || player.isDowned) return;
+        const xpBonus = Math.floor(xpAmount * (player.stats.int * 0.05)); // +5% XP per INT point
+        const totalXpGained = xpAmount + xpBonus;
+        player.xp += totalXpGained;
+        player.runXp += totalXpGained;
+
+        // Instantly notify the client to save their new Account XP total.
+        const playerSocket = io.sockets.sockets.get(player.id);
+        if (playerSocket) {
+            playerSocket.emit('accountXpGained', { amount: totalXpGained });
+        }
+
+        if (xpAmount > 0) {
+            let logText = `${player.name} gained ${xpAmount} XP.`;
+            if (xpBonus > 0) logText += ` (including ${xpBonus} bonus from INT!)`;
+            room.chatLog.push({ type: 'system-good', text: logText, timestamp: Date.now() });
+        }
         
-        while (player.xp >= player.xpToNextLevel) {
-            player.level++;
-            player.xp -= player.xpToNextLevel;
-            player.xpToNextLevel = Math.floor(player.xpToNextLevel * 1.5); // Increase XP requirement for next level
-
-            // Level up benefits
-            player.stats.currentHp = player.stats.maxHp; // Full heal
-            const classData = gameData.classes[player.class];
-            if (classData && classData.primaryStat) {
-                // Apply permanent stat boost for the run
-                if (!player.accountUpgrades[player.class]) player.accountUpgrades[player.class] = {};
-                const primaryStat = classData.primaryStat;
-                player.accountUpgrades[player.class][primaryStat] = (player.accountUpgrades[player.class][primaryStat] || 0) + 1;
+        if (player.xp >= player.xpToNextLevel && !player.pendingAction) {
+            player.pendingAction = { actionType: 'levelUp' };
+            room.gameState.isPaused = true;
+            room.gameState.pauseReason = `${player.name} is leveling up!`;
+            
+            if (playerSocket && !player.isNpc) {
+                playerSocket.emit('levelUpPrompt', {
+                    level: player.level + 1,
+                    class: player.class,
+                    currentStats: player.stats,
+                });
+            } else {
+                // Auto-level up for disconnected players or NPCs
+                const primaryStat = gameData.classes[player.class]?.primaryStat || 'str';
+                this.resolveLevelUpChoice(null, { player, room, payload: { stat: primaryStat }});
             }
-            player.stats = this.calculatePlayerStats(player, room.gameState.partyHope); // Recalculate stats with the new bonus
-
-            room.chatLog.push({ type: 'system-good', playerName: player.name, text: `${player.name} has reached Level ${player.level}! Stats increased and fully healed!`, timestamp: Date.now() });
         }
     }
 
     // --- 3.5. Turn Management ---
-    endCurrentTurn(roomId) {
-        const room = this.rooms[roomId];
-        if (!room || room.gameState.phase !== 'started') return;
-
-        // --- STABILITY FIX: Hard stop the turn cycle if the game is over ---
-        if (room.gameState.winner) {
-            console.log(`[GAME ENDED] Turn cycle stopped for room ${roomId}.`);
-            return;
+    beginEndOfTurnPhase(room, player) {
+        const effectsToSaveAgainst = player.statusEffects.filter(e => e.trigger === 'end' && e.saveDC);
+        
+        if (effectsToSaveAgainst.length > 0) {
+            player.pendingAction = {
+                actionType: 'statusSaves',
+                saves: effectsToSaveAgainst
+            };
+            this._startOrContinueStatusSaveSequence(room, player);
+        } else {
+            this.moveToNextTurn(room);
         }
+    }
 
+    moveToNextTurn(room) {
+        if (room.gameState.winner) return;
         const explorers = Object.values(room.players).filter(p => p.role === 'Explorer');
         
-        // Check for win/loss conditions
+        const handleGameOver = (winner) => {
+            room.gameState.winner = winner;
+            this._modifyPartyHope(room, winner === 'Explorers' ? 10 : -10);
+            
+            explorers.forEach(p => {
+                const bonusXp = Math.floor((p.level * 50) + (room.gameState.turnCount * 10) + (p.enemiesDefeated * 5));
+                const playerSocket = io.sockets.sockets.get(p.id);
+                if (playerSocket) {
+                    playerSocket.emit('gameOver', { 
+                        winner: winner, 
+                        runXp: p.runXp,
+                        bonusXp: bonusXp
+                    });
+                    // Also emit the final xp gain to be saved to localStorage
+                    playerSocket.emit('accountXpGained', { amount: bonusXp });
+                }
+            });
+        };
+        
         if (explorers.every(p => p.isDowned)) {
-            room.gameState.winner = 'DM';
-            io.to(roomId).emit('gameOver', { winner: 'DM', score: room.gameState.runScore });
+            handleGameOver('DM');
             return;
         }
         
-        // This is a placeholder win condition. A real game would have a more complex trigger.
         if (room.gameState.board.monsters.some(m => m.isBoss && m.currentHp <= 0)) {
-            room.gameState.winner = 'Explorers';
-            io.to(roomId).emit('gameOver', { winner: 'Explorers', score: room.gameState.runScore });
+            handleGameOver('Explorers');
             return;
         }
 
         let nextPlayerIndex = (room.gameState.currentPlayerIndex + 1) % room.gameState.turnOrder.length;
         let nextPlayer = room.players[room.gameState.turnOrder[nextPlayerIndex]];
         
-        // Skip downed or disconnected players
         let attempts = 0;
         while ((nextPlayer.isDowned || nextPlayer.disconnected) && attempts < room.gameState.turnOrder.length) {
             nextPlayerIndex = (nextPlayerIndex + 1) % room.gameState.turnOrder.length;
             nextPlayer = room.players[room.gameState.turnOrder[nextPlayerIndex]];
             attempts++;
         }
-        if (attempts >= room.gameState.turnOrder.length) { // All players are down/disconnected
-            room.gameState.winner = 'DM';
-            io.to(roomId).emit('gameOver', { winner: 'DM', score: room.gameState.runScore });
+        if (attempts >= room.gameState.turnOrder.length) {
+            handleGameOver('DM');
             return;
         }
 
         room.gameState.currentPlayerIndex = nextPlayerIndex;
         if (nextPlayer.id === 'npc-dm') {
             room.gameState.turnCount++;
+             // Grant survival XP at the start of each new round
+            const survivalXp = 5 + room.gameState.turnCount;
+            Object.values(room.players).forEach(p => {
+                if(p.role === 'Explorer' && !p.isDowned) {
+                    this._addXpToPlayer(room, p, survivalXp);
+                }
+            });
+             if(explorers.some(p => p.pendingAction?.actionType === 'levelUp')) {
+                this.emitGameState(room.id);
+                return; // Halt turn progression if someone is leveling up. It will be resumed by resolveLevelUpChoice.
+            }
         }
         nextPlayer.hasTakenFirstTurn = true;
 
@@ -642,16 +720,13 @@ class GameManager {
     }
     
     startNewTurn(room, player) {
-        // Reset AP and turn-based flags
         player.currentAp = player.stats.maxAP;
         player.usedAbilityThisTurn = false;
         
-        // Handle Shield HP decay
         if (player.stats.shieldHp > 0) {
-            player.stats.shieldHp = 0; // Shield HP is lost at the start of the next turn
+            player.stats.shieldHp = 0;
         }
 
-        // Handle status effects
         player.statusEffects.forEach(effect => {
             if (effect.trigger === 'start' && effect.damage) {
                 const damage = this.rollDice(effect.damage);
@@ -662,7 +737,8 @@ class GameManager {
         });
         player.statusEffects = player.statusEffects.filter(e => e.duration > 0);
         
-        // Handle World Event duration
+        player.stats = this.calculatePlayerStats(player, room.gameState.partyHope);
+        
         if (room.gameState.worldEvents.duration > 0) {
             room.gameState.worldEvents.duration--;
             if (room.gameState.worldEvents.duration === 0) {
@@ -674,7 +750,7 @@ class GameManager {
         io.to(room.id).emit('turnStarted', { playerId: player.id });
         
         if (player.isNpc) {
-            setTimeout(() => this.takeNpcTurn(room, player), 1500); // Delay for feel
+            setTimeout(() => this.takeNpcTurn(room, player), 1500);
         }
         
         this.emitGameState(room.id);
@@ -687,16 +763,32 @@ class GameManager {
         } else if (npc.role === 'Explorer') {
             this.takeExplorerNpcTurn(room, npc);
         }
+        // End of turn saves for NPCs are handled after their actions.
+        setTimeout(() => {
+            if (!room.gameState.isPaused) {
+                this.beginEndOfTurnPhase(room, npc)
+            }
+        }, 1000);
     }
     
     takeDmTurn(room, dm) {
-        // --- GAME PACING: Only spawn a monster if the board is empty, and even then, only 50% of the time. ---
-        if (room.gameState.board.monsters.length === 0) {
-            if (Math.random() < 0.5) { // 50% chance to spawn if board is empty
+        const maxMonstersOnBoard = 4;
+        const currentMonsterCount = room.gameState.board.monsters.length;
+        let spawnChance = 0.5; // Base 50% chance to consider spawning.
+
+        if (currentMonsterCount < 2) {
+            spawnChance = 0.75; // Increased to 75% if board is sparse
+        }
+
+        if (currentMonsterCount < maxMonstersOnBoard && Math.random() < spawnChance) {
+            const numToSpawn = Math.random() > 0.8 ? 2 : 1; // 20% chance to spawn two
+            
+            for (let i = 0; i < numToSpawn; i++) {
+                if (room.gameState.board.monsters.length >= maxMonstersOnBoard) break;
+
                 const tier = room.gameState.turnCount < 10 ? 'tier1' : (room.gameState.turnCount < 20 ? 'tier2' : 'tier3');
                 const monsterCard = this.drawCardFromDeck(room.id, `monster.${tier}`);
                 if (monsterCard) {
-                    // Infinite Scaling Logic
                     if (room.gameState.turnCount > 20) {
                         const scalingFactor = Math.floor((room.gameState.turnCount - 20) / 10) + 1;
                         monsterCard.name = `Dread ${monsterCard.name}`;
@@ -706,45 +798,59 @@ class GameManager {
                     }
                     monsterCard.currentHp = monsterCard.maxHp;
                     monsterCard.id = `monster-${this.generateUniqueCardId()}`;
+                    monsterCard.statusEffects = [];
                     room.gameState.board.monsters.push(monsterCard);
                     const spawnMessage = gameData.npcDialogue.dm.playMonster[Math.floor(Math.random() * gameData.npcDialogue.dm.playMonster.length)];
                     room.chatLog.push({ type: 'dm', text: `${spawnMessage} A ${monsterCard.name} appears!`, timestamp: Date.now() });
                 }
-            } else {
-                 room.chatLog.push({ type: 'dm', text: "An eerie silence fills the air... for now.", timestamp: Date.now() });
             }
-        } else {
-            // If monsters are on the board, they all act.
-            room.gameState.board.monsters.forEach(monster => {
-                const targetablePlayers = Object.values(room.players).filter(p => p.role === 'Explorer' && !p.isDowned);
-                if (targetablePlayers.length > 0) {
-                    const target = targetablePlayers[Math.floor(Math.random() * targetablePlayers.length)];
-                    this.resolveAttack(room, monster, target);
-                }
-            });
+        } else if (room.gameState.board.monsters.length === 0) {
+            room.chatLog.push({ type: 'dm', text: "An eerie silence fills the air... for now.", timestamp: Date.now() });
         }
-        this.endCurrentTurn(room.id);
+
+        // Monsters take their actions
+        room.gameState.board.monsters.forEach(monster => {
+            const targetablePlayers = Object.values(room.players).filter(p => p.role === 'Explorer' && !p.isDowned);
+            if (targetablePlayers.length > 0) {
+                const target = targetablePlayers[Math.floor(Math.random() * targetablePlayers.length)];
+                this.resolveAttack(room, monster, target, monster);
+            }
+        });
     }
     
     takeExplorerNpcTurn(room, npc) {
-        // Simple AI: Use best attack on a random monster. If low on HP, use a healing item.
-        const monsters = room.gameState.board.monsters;
-        
-        const canAttack = npc.currentAp >= 1 && monsters.length > 0;
-        const needsHealing = npc.stats.currentHp < npc.stats.maxHp / 2;
-        const healingPotion = npc.hand.find(c => c.name.includes("Healing Potion"));
-
-        if (needsHealing && healingPotion && npc.currentAp >= healingPotion.apCost) {
-            this.resolveUseConsumable(room, npc, healingPotion, npc);
-        } else if (canAttack) {
-            const weapon = npc.equipment.weapon || { name: 'Unarmed Strike', type: 'Weapon', apCost: 1, effect: { dice: '1d4' } };
-            const target = monsters[Math.floor(Math.random() * monsters.length)];
-            this.resolveAttack(room, npc, target, weapon);
-        } else {
-             this.resolveGuard(room, npc);
-        }
-        
-        setTimeout(() => this.endCurrentTurn(room.id), 1000); // Give a second before ending turn
+        const actionLoop = () => {
+            const currentNpc = room.players[npc.id];
+            if (!currentNpc || currentNpc.isDowned || currentNpc.currentAp <= 0) {
+                return; // End action loop
+            }
+    
+            const monsters = room.gameState.board.monsters.filter(m => m.currentHp > 0);
+            const needsHealing = currentNpc.stats.currentHp < currentNpc.stats.maxHp / 2;
+            const healingPotion = currentNpc.hand.find(c => c.name.includes("Healing Potion"));
+            const weapon = currentNpc.equipment.weapon || { name: 'Unarmed Strike', type: 'Weapon', apCost: 1, effect: { dice: '1d4' } };
+            
+            let actionTaken = false;
+    
+            if (needsHealing && healingPotion && currentNpc.currentAp >= healingPotion.apCost) {
+                this.resolveUseConsumable(room, currentNpc, healingPotion, currentNpc);
+                actionTaken = true;
+            } 
+            else if (monsters.length > 0 && currentNpc.currentAp >= (weapon.apCost || 1)) {
+                const target = monsters[Math.floor(Math.random() * monsters.length)];
+                this.resolveAttack(room, currentNpc, target, weapon);
+                actionTaken = true;
+            }
+            else if (currentNpc.currentAp >= gameData.actionCosts.guard) {
+                this.resolveGuard(room, currentNpc);
+                actionTaken = true;
+            }
+    
+            if (actionTaken && room.players[npc.id]?.currentAp > 0) {
+                setTimeout(actionLoop, 2000); 
+            }
+        };
+        actionLoop();
     }
     
     // --- 3.7. Action Resolution ---
@@ -752,7 +858,17 @@ class GameManager {
         try {
             const room = this.findRoomBySocket(socket);
             const player = room?.players[socket.id];
-            if (!room || !player) return socket.emit('diceRollError'); // Use a generic error
+            if (!room || !player) return;
+            
+            // Allow level up choices even if it's not the player's turn or game is paused
+            if (payload.action === 'resolveLevelUpChoice') {
+                 this.resolveLevelUpChoice(socket, { player, room, payload });
+                 return;
+            }
+
+            if (player.pendingAction && payload.action !== 'resolveAttackRoll' && payload.action !== 'resolveDiceSequenceRoll') {
+                return socket.emit('actionError', 'You must resolve your current action first.');
+            }
 
             switch (payload.action) {
                 case 'attack':
@@ -766,8 +882,11 @@ class GameManager {
                 case 'resolveAttackRoll':
                     this.resolveAttackRoll(room, player, payload.weaponId, payload.targetId);
                     break;
-                case 'resolveDamageRoll':
-                    this.resolveDamageRoll(room, player, payload.weaponId, payload.targetId);
+                case 'resolveDiceSequenceRoll':
+                    this.resolveDiceSequenceRoll(room, player);
+                    break;
+                case 'resolveStatusSaveRoll':
+                    this.resolveStatusSaveRoll(room, player, payload);
                     break;
                 case 'useConsumable':
                      const consumable = player.hand.find(c => c.id === payload.cardId);
@@ -829,51 +948,164 @@ class GameManager {
             if (narrative) {
                 room.chatLog.push({ type: 'narrative', playerName: attacker.name, playerId: attacker.id, text: escapeHtml(narrative), timestamp: Date.now() });
             }
+            
+            io.to(room.id).emit('promptAttackRoll', {
+                rollerId: attacker.id,
+                rollerName: attacker.name,
+                title: `Attack Roll: ${attacker.name} vs ${target.name}`,
+                description: `Using ${weaponCard.name}.`,
+                dice: 'd20',
+                bonus: attacker.stats.hitBonus,
+                targetAC: target.requiredRollToHit,
+                weaponId: weaponCard.id,
+                targetId: target.id
+            });
+            return;
+        } else {
+             // Monster attack is handled instantly
+            this._resolveNpcOrMonsterAttack(room, attacker, target, weaponCard);
         }
-        
-        // Broadcast the roll prompt to the entire room
+    }
+
+    _resolveNpcOrMonsterAttack(room, attacker, target, weaponCard) {
+        const isPlayerTarget = !!target.class;
+    
+        const attackBonus = attacker.attackBonus;
+        const targetAC = isPlayerTarget ? (target.stats.shieldBonus + 10) : target.requiredRollToHit;
+    
         io.to(room.id).emit('promptAttackRoll', {
-            rollerId: isPlayerAttacker ? attacker.id : 'npc-dm',
+            rollerId: 'npc-dm', // The DM is the one rolling for the monster
             rollerName: attacker.name,
             title: `Attack Roll: ${attacker.name} vs ${target.name}`,
             description: `Using ${weaponCard.name}.`,
-            dice: '1d20',
-            bonus: isPlayerAttacker ? attacker.stats.hitBonus + attacker.stats.damageBonus : attacker.attackBonus,
-            targetAC: isPlayerAttacker ? target.requiredRollToHit : target.stats.shieldBonus + 10,
-            weaponId: weaponCard.id,
-            targetId: target.id
+            dice: 'd20',
+            bonus: attackBonus,
+            targetAC: targetAC,
         });
+    
+        setTimeout(() => {
+            const roll = this.rollDice('1d20');
+            const total = roll + attackBonus;
+            const outcome = total >= targetAC ? "Hit" : "Miss";
+    
+            room.chatLog.push({ type: 'combat', rollerName: attacker.name, rollerId: 'npc-dm', text: `${attacker.name} attacks ${target.name} with ${weaponCard.name}... It's a ${outcome}! (Rolled ${roll} + ${attackBonus} vs AC ${targetAC})`, timestamp: Date.now() });
+    
+            const attackResolvedPayload = {
+                rollerId: 'npc-dm',
+                rollerName: attacker.name,
+                roll, bonus: attackBonus, total, targetAC, outcome 
+            };
+            io.to(room.id).emit('attackResolved', attackResolvedPayload);
+            
+            if (outcome === "Hit") {
+                setTimeout(() => {
+                    const damageBonus = 0;
+                    const damageRoll = this.rollDice(weaponCard.effect.dice);
+                    const totalDamage = damageRoll + damageBonus;
+    
+                    let logText = `${attacker.name} deals ${totalDamage} damage to ${target.name}!`;
+    
+                    target.stats.currentHp -= totalDamage;
+                    if (target.stats.currentHp <= 0) {
+                        target.stats.currentHp = 0;
+                        target.isDowned = true;
+                        logText += ` ${target.name} is Downed!`;
+                        this._modifyPartyHope(room, -2);
+                    }
+    
+                    room.chatLog.push({ type: 'combat-hit', rollerName: attacker.name, text: logText, timestamp: Date.now() });
+                    
+                    const damageResolvedPayload = {
+                        rollerId: 'npc-dm',
+                        rollerName: attacker.name,
+                        rolls: [damageRoll], // package as array for consistency
+                        damageRoll, damageBonus, totalDamage, wasDefeated: target.isDowned
+                    };
+                    io.to(room.id).emit('damageResolved', damageResolvedPayload);
+                    this.emitGameState(room.id);
+                }, 1500);
+            } else {
+                this.emitGameState(room.id);
+            }
+        }, 1500); // Slower delay for DM rolls
+    }
+
+    _consumeAndApplyAttackBuffs(player, logParts) {
+        const consumedBonuses = { hitBonus: 0, damageBonus: 0, extraDamageDice: '' };
+        const effectsToRemove = [];
+    
+        player.statusEffects.forEach(effect => {
+            if (effect.consumesOn === 'attack') {
+                if(effect.bonuses) {
+                    consumedBonuses.hitBonus += effect.bonuses.hitBonus || 0;
+                    consumedBonuses.damageBonus += effect.bonuses.damageBonus || 0;
+                }
+                if(effect.extraDamageDice) {
+                    if (consumedBonuses.extraDamageDice) {
+                        consumedBonuses.extraDamageDice += `+${effect.extraDamageDice}`;
+                    } else {
+                        consumedBonuses.extraDamageDice = effect.extraDamageDice;
+                    }
+                }
+                logParts.push(`empowered by ${effect.name}`);
+                effectsToRemove.push(effect.name);
+            }
+        });
+    
+        if (effectsToRemove.length > 0) {
+            player.statusEffects = player.statusEffects.filter(e => !effectsToRemove.includes(e.name));
+        }
+        
+        return consumedBonuses;
     }
 
     resolveAttackRoll(room, player, weaponId, targetId) {
         try {
-            const attacker = player; // In this context, the player is always the attacker
+            const attacker = player;
             const target = room.gameState.board.monsters.find(m => m.id === targetId);
-            const weapon = Object.values(attacker.equipment).find(c => c && c.id === weaponId) || (weaponId === 'unarmed' ? { name: 'Unarmed Strike', effect: { dice: '1d4' }} : null);
+            const weapon = Object.values(attacker.equipment).find(c => c && c.id === weaponId) || (weaponId === 'unarmed' ? { id: 'unarmed', name: 'Unarmed Strike', effect: { dice: '1d4' } } : null);
             if (!attacker || !target || !weapon) return io.to(room.id).emit('diceRollError');
     
-            const roll = this.rollDice('1d20');
-            const bonus = attacker.stats.hitBonus + attacker.stats.damageBonus;
+            const logParts = [];
+            const consumedBonuses = this._consumeAndApplyAttackBuffs(attacker, logParts);
+    
+            const roll = this.rollDie('d20');
+            const bonus = attacker.stats.hitBonus + consumedBonuses.hitBonus;
             const total = roll + bonus;
             const targetAC = target.requiredRollToHit;
             const outcome = total >= targetAC ? "Hit" : "Miss";
     
-            room.chatLog.push({ type: 'combat', rollerName: attacker.name, rollerId: attacker.id, text: `${attacker.name} attacks ${target.name} with ${weapon.name}... It's a ${outcome}! (Rolled ${roll} + ${bonus} vs AC ${targetAC})`, timestamp: Date.now() });
+            let outcomeText = logParts.length > 0 ? `, ${logParts.join(', ')}` : '';
+            room.chatLog.push({ type: 'combat', rollerName: attacker.name, rollerId: attacker.id, text: `${attacker.name} attacks ${target.name} with ${weapon.name}${outcomeText}... It's a ${outcome}! (Rolled ${roll} + ${bonus} vs AC ${targetAC})`, timestamp: Date.now() });
     
-            io.to(room.id).emit('attackResolved', { roll, bonus, total, targetAC, outcome });
+            io.to(room.id).emit('attackResolved', { rollerId: attacker.id, rollerName: attacker.name, roll, bonus, total, targetAC, outcome });
     
             if (outcome === 'Hit') {
-                io.to(room.id).emit('promptDamageRoll', {
-                    rollerId: attacker.id,
-                    rollerName: attacker.name,
-                    title: `Damage Roll: ${weapon.name}`,
-                    description: `Rolling for damage against ${target.name}.`,
-                    dice: weapon.effect.dice,
-                    bonus: attacker.stats.damageBonus,
-                    weaponId: weapon.id,
-                    targetId: target.id
-                });
+                const combinedDice = [weapon.effect.dice, consumedBonuses.extraDamageDice].filter(Boolean).join('+');
+                const parsed = this.parseDiceString(combinedDice);
+
+                attacker.pendingAction = { 
+                    actionType: 'damageRoll',
+                    weaponId, 
+                    targetId, 
+                    rolls: [],
+                    diceToRoll: parsed.dice,
+                    staticBonus: parsed.bonus + attacker.stats.damageBonus + consumedBonuses.damageBonus,
+                    totalDice: parsed.dice.length,
+                    title: weapon.name,
+                    sourceAttacker: { id: attacker.id, name: attacker.name, isPlayer: true }
+                };
+
+                setTimeout(() => {
+                    const currentRoom = this.rooms[room.id];
+                    const currentPlayer = currentRoom?.players[attacker.id];
+                    if (currentRoom && currentPlayer && currentPlayer.pendingAction?.actionType === 'damageRoll') {
+                        this._startOrContinueDiceSequence(currentRoom, currentPlayer);
+                    }
+                }, 1500);
+
             } else {
+                attacker.stats = this.calculatePlayerStats(attacker, room.gameState.partyHope);
                 this.emitGameState(room.id);
             }
         } catch(e) {
@@ -882,105 +1114,281 @@ class GameManager {
         }
     }
 
-    resolveDamageRoll(room, player, weaponId, targetId) {
-        try {
-            const attacker = player;
-            const target = room.gameState.board.monsters.find(m => m.id === targetId);
-            const weapon = Object.values(attacker.equipment).find(c => c && c.id === weaponId) || (weaponId === 'unarmed' ? { name: 'Unarmed Strike', effect: { dice: '1d4' }} : null);
-            if (!attacker || !target || !weapon) return io.to(room.id).emit('diceRollError');
-    
-            const damageRoll = this.rollDice(weapon.effect.dice);
-            const damageBonus = attacker.stats.damageBonus;
-            const totalDamage = damageRoll + damageBonus;
-    
-            target.currentHp -= totalDamage;
-            const wasDefeated = target.currentHp <= 0;
-            let logText = `${attacker.name} deals ${totalDamage} damage to ${target.name} with ${weapon.name}!`;
-    
-            if (wasDefeated) {
-                logText += ` ${target.name} has been defeated!`;
-                room.gameState.runScore += 10;
-                this._addXpToPlayer(room, attacker, target.xpValue || 10);
-                room.gameState.board.monsters = room.gameState.board.monsters.filter(m => m.id !== target.id);
-                this.checkForLootDrop(room, target);
-            }
-    
-            room.chatLog.push({ type: 'combat-hit', rollerName: attacker.name, rollerId: attacker.id, text: logText, timestamp: Date.now() });
-    
-            io.to(room.id).emit('damageResolved', { damageRoll, damageBonus, totalDamage, wasDefeated });
-            this.emitGameState(room.id);
-        } catch(e) {
-            console.error("Error in resolveDamageRoll", e);
-            io.to(room.id).emit('diceRollError');
-        }
-    }
-
     resolveUseConsumable(room, player, card, target) {
         if (player.currentAp < (card.apCost || 1)) return;
-        player.currentAp -= (card.apCost || 1);
-    
-        const cardIndex = player.hand.findIndex(c => c.id === card.id);
-        if (cardIndex !== -1) {
-            player.hand.splice(cardIndex, 1);
-            const discardPile = this._getDiscardPileForCard(room, card);
-            discardPile.push(card);
-        }
     
         const effect = card.effect;
+        const cardIndex = player.hand.findIndex(c => c.id === card.id);
+
+        if (effect.dice && (effect.type === 'heal' || effect.type === 'damage')) {
+            player.currentAp -= (card.apCost || 1);
+            if (cardIndex !== -1) {
+                const discardedCard = player.hand.splice(cardIndex, 1)[0];
+                this._getDiscardPileForCard(room, discardedCard).push(discardedCard);
+            }
+            
+            const parsed = this.parseDiceString(effect.dice);
+            let staticBonus = parsed.bonus;
+            if (effect.type === 'heal') staticBonus += player.stats.healingPower;
+
+            player.pendingAction = {
+                actionType: 'cardEffectRoll',
+                card,
+                targetId: target.id,
+                rolls: [],
+                diceToRoll: parsed.dice,
+                staticBonus: staticBonus,
+                totalDice: parsed.dice.length,
+                title: card.name,
+                sourceAttacker: { id: player.id, name: player.name, isPlayer: true }
+            };
+
+            this._startOrContinueDiceSequence(room, player);
+            this.emitGameState(room.id);
+            return;
+        }
+    
+        player.currentAp -= (card.apCost || 1);
+        if (cardIndex !== -1) {
+            player.hand.splice(cardIndex, 1);
+            this._getDiscardPileForCard(room, card).push(card);
+        }
+    
         let logText = `${player.name} uses ${card.name}`;
         if (target.id !== player.id) logText += ` on ${target.name}`;
         logText += '.';
     
-        if (effect.type === 'heal') {
-            const healing = this.rollDice(effect.dice);
-            target.stats.currentHp = Math.min(target.stats.maxHp, target.stats.currentHp + healing);
-            logText += ` ${target.name} heals for ${healing} HP.`;
+        if (effect.type === 'buff') {
+            this._applyStatusEffect(room, target, effect.status, effect.duration);
+            logText += ` ${target.name} becomes ${effect.status}.`;
         }
-        // ... more consumable effects here
+        if (effect.type === 'utility' && effect.utilityType === 'add_shield_hp') {
+            target.stats.shieldHp = (target.stats.shieldHp || 0) + effect.value;
+            logText += ` ${target.name} gains ${effect.value} Shield HP.`;
+        }
     
         room.chatLog.push({ type: 'action-good', playerName: player.name, text: logText, timestamp: Date.now() });
-        target.stats = this.calculatePlayerStats(target, room.gameState.partyHope); // Recalculate stats for target
+        if (target.class) {
+            target.stats = this.calculatePlayerStats(target, room.gameState.partyHope);
+        }
         this.emitGameState(room.id);
     }
     
     resolveCastSpell(room, player, card, target) {
         if (player.currentAp < (card.apCost || 1)) return;
-        player.currentAp -= (card.apCost || 1);
-
-        // Gameplay Change: Spells are not discarded on use.
-        // const cardIndex = player.hand.findIndex(c => c.id === card.id);
-        // if (cardIndex !== -1) {
-        //     player.hand.splice(cardIndex, 1);
-        //     const discardPile = this._getDiscardPileForCard(room, card);
-        //     discardPile.push(card);
-        // }
     
         const effect = card.effect;
-        let logText = `${player.name} casts ${card.name}`;
-         if (target) logText += ` on ${target.name}`;
-        logText += '.';
-    
-        if (effect.type === 'damage') {
-             const damage = this.rollDice(effect.dice);
-             target.currentHp -= damage;
-             logText += ` It deals ${damage} damage!`;
-             if(target.currentHp <= 0) {
-                 logText += ` ${target.name} is defeated!`;
-                 room.gameState.runScore += 10;
-                 this._addXpToPlayer(room, player, target.xpValue || 10);
-                 room.gameState.board.monsters = room.gameState.board.monsters.filter(m => m.id !== target.id);
-                 this.checkForLootDrop(room, target);
-             }
-        } else if (effect.type === 'heal') {
-            const healing = this.rollDice(effect.dice);
-            target.stats.currentHp = Math.min(target.stats.maxHp, target.stats.currentHp + healing);
-            logText += ` ${target.name} heals for ${healing} HP.`;
-            target.stats = this.calculatePlayerStats(target, room.gameState.partyHope);
+        if (effect.dice && (effect.type === 'heal' || effect.type === 'damage')) {
+            player.currentAp -= (card.apCost || 1);
+            const parsed = this.parseDiceString(effect.dice);
+            let staticBonus = parsed.bonus;
+            if (effect.type === 'heal') staticBonus += player.stats.healingPower;
+            if (effect.type === 'damage') staticBonus += player.stats.spellPower;
+
+            player.pendingAction = {
+                actionType: 'cardEffectRoll',
+                card,
+                targetId: target?.id,
+                rolls: [],
+                diceToRoll: parsed.dice,
+                staticBonus: staticBonus,
+                totalDice: parsed.dice.length,
+                title: card.name,
+                sourceAttacker: { id: player.id, name: player.name, isPlayer: true }
+            };
+            this._startOrContinueDiceSequence(room, player);
+            this.emitGameState(room.id);
+            return;
         }
-        // ... more spell effects
     
+        player.currentAp -= (card.apCost || 1);
+        let logText = `${player.name} casts ${card.name}`;
+        if (target) logText += ` on ${target.name}`;
+        logText += '.';
+        
         room.chatLog.push({ type: 'action-good', playerName: player.name, text: logText, timestamp: Date.now() });
         this.emitGameState(room.id);
+    }
+    
+    _startOrContinueDiceSequence(room, player) {
+        const pa = player.pendingAction;
+        if (!pa || !pa.diceToRoll) return;
+
+        if (pa.diceToRoll.length > 0) {
+            const dieToRoll = pa.diceToRoll[0];
+            io.to(room.id).emit('promptDiceSequenceRoll', {
+                rollerId: player.id,
+                rollerName: player.name,
+                title: pa.title || 'Rolling',
+                description: `Rolling for ${pa.actionType === 'damageRoll' ? 'damage' : 'effect'}.`,
+                dice: dieToRoll,
+                sequenceInfo: {
+                    current: pa.rolls.length + 1,
+                    total: pa.totalDice
+                }
+            });
+        } else {
+            this._resolveDiceSequence(room, player);
+        }
+    }
+
+    resolveDiceSequenceRoll(room, player) {
+        const pa = player.pendingAction;
+        if (!pa || pa.diceToRoll.length === 0) return io.to(room.id).emit('diceRollError');
+
+        const dieType = pa.diceToRoll.shift(); // Remove the die from the queue
+        const rollValue = this.rollDie(dieType);
+        pa.rolls.push(rollValue);
+
+        io.to(room.id).emit('diceSequenceRollResult', {
+            rollerId: player.id,
+            rollerName: player.name,
+            rollValue,
+            sequenceInfo: {
+                current: pa.rolls.length,
+                total: pa.totalDice
+            }
+        });
+        
+        // Use a short delay before continuing to allow players to see the result
+        setTimeout(() => this._startOrContinueDiceSequence(room, player), 1500);
+    }
+
+    _resolveDiceSequence(room, player) {
+        const pa = player.pendingAction;
+        if (!pa) return;
+    
+        const totalRollValue = pa.rolls.reduce((sum, r) => sum + r, 0);
+        const totalValue = totalRollValue + pa.staticBonus;
+        let wasDefeated = false;
+        
+        const sourceAttacker = pa.sourceAttacker || player;
+    
+        if (pa.actionType === 'damageRoll') {
+            const target = room.gameState.board.monsters.find(m => m.id === pa.targetId);
+            if (!target) {
+                // Target might have been defeated by another action. Abort gracefully.
+                player.pendingAction = null;
+                io.to(player.id).emit('actionError', `Target ${pa.targetId} no longer valid.`);
+                io.to(player.id).emit('diceRollError');
+                this.emitGameState(room.id);
+                return;
+            }
+            
+            target.currentHp -= totalValue;
+            wasDefeated = target.currentHp <= 0;
+            let logText = `${sourceAttacker.name} deals ${totalValue} damage to ${target.name}!`;
+    
+            if (wasDefeated) {
+                logText += ` ${target.name} has been defeated!`;
+                this._grantXpForKill(room, sourceAttacker, target);
+                room.gameState.board.monsters = room.gameState.board.monsters.filter(m => m.id !== target.id);
+                this.checkForLootDrop(room, target);
+            }
+            room.chatLog.push({ type: 'combat-hit', rollerName: sourceAttacker.name, rollerId: sourceAttacker.id, text: logText, timestamp: Date.now() });
+            io.to(room.id).emit('damageResolved', { rollerId: player.id, rollerName: sourceAttacker.name, rolls: pa.rolls, damageRoll: totalRollValue, damageBonus: pa.staticBonus, totalDamage: totalValue, wasDefeated });
+        
+        } else if (pa.actionType === 'cardEffectRoll' || pa.actionType === 'abilityEffectRoll') {
+            const effectSource = pa.card || pa.ability;
+            const effect = effectSource.effect;
+            const effectType = effect.type;
+    
+            // NEW: Handle AOE target separately
+            if (effect.target === 'aoe') {
+                const monsters = room.gameState.board.monsters;
+                let targetsHit = 0;
+                let defeatedMonsters = [];
+    
+                monsters.forEach(monster => {
+                    monster.currentHp -= totalValue;
+                    targetsHit++;
+                    if (monster.currentHp <= 0) {
+                        defeatedMonsters.push(monster.name);
+                        this._grantXpForKill(room, sourceAttacker, monster);
+                        this.checkForLootDrop(room, monster);
+                    }
+                });
+                
+                room.gameState.board.monsters = room.gameState.board.monsters.filter(m => m.currentHp > 0);
+                
+                let logText = `${sourceAttacker.name}'s ${effectSource.name} hits ${targetsHit} target(s) for ${totalValue} damage each!`;
+                if (defeatedMonsters.length > 0) {
+                    logText += ` ${defeatedMonsters.join(', ')} defeated!`;
+                }
+                room.chatLog.push({ type: 'action-good', rollerName: sourceAttacker.name, rollerId: sourceAttacker.id, text: logText, timestamp: Date.now() });
+                io.to(room.id).emit('cardEffectRollResolved', { rollerId: player.id, rollerName: sourceAttacker.name, rolls: pa.rolls, rollValue: totalRollValue, bonus: pa.staticBonus, totalValue: totalValue, effectType, cardName: effectSource.name, targetName: 'Multiple Targets', wasDefeated: defeatedMonsters.length > 0 });
+            } else {
+                // Handle single-target logic
+                const target = room.players[pa.targetId] || room.gameState.board.monsters.find(m => m.id === pa.targetId);
+                
+                if (!target) {
+                    const errorMessage = `${effectSource.name} fizzles! Target is no longer valid.`;
+                    room.chatLog.push({ type: 'system-bad', rollerName: sourceAttacker.name, rollerId: sourceAttacker.id, text: errorMessage, timestamp: Date.now() });
+                    io.to(player.id).emit('actionError', errorMessage);
+                    io.to(player.id).emit('diceRollError');
+                    player.pendingAction = null;
+                    this.emitGameState(room.id);
+                    return;
+                }
+    
+                let logText = '';
+                if (effectType === 'heal') {
+                    target.stats.currentHp = Math.min(target.stats.maxHp, target.stats.currentHp + totalValue);
+                    logText = `${sourceAttacker.name} uses ${effectSource.name} to heal ${target.name} for ${totalValue} HP!`;
+                } else if (effectType === 'damage') {
+                    if (target.class) target.stats.currentHp -= totalValue;
+                    else target.currentHp -= totalValue;
+                    wasDefeated = (target.class ? target.stats.currentHp : target.currentHp) <= 0;
+                    logText = `${sourceAttacker.name}'s ${effectSource.name} deals ${totalValue} damage to ${target.name}!`;
+                    
+                    if (wasDefeated) {
+                        logText += ` ${target.name} has been defeated!`;
+                        if(!target.class) {
+                            this._grantXpForKill(room, sourceAttacker, target);
+                            room.gameState.board.monsters = room.gameState.board.monsters.filter(m => m.id !== target.id);
+                            this.checkForLootDrop(room, target);
+                        } else {
+                            target.stats.currentHp = 0;
+                            target.isDowned = true;
+                        }
+                    } else if (effect.chanceToApplyStatus && Math.random() < effect.chanceToApplyStatus.chance) {
+                        this._applyStatusEffect(room, target, effect.chanceToApplyStatus.status, 2);
+                        logText += ` ${target.name} is now ${effect.chanceToApplyStatus.status}!`;
+                    }
+                }
+                room.chatLog.push({ type: 'action-good', rollerName: sourceAttacker.name, rollerId: sourceAttacker.id, text: logText, timestamp: Date.now() });
+                io.to(room.id).emit('cardEffectRollResolved', { rollerId: player.id, rollerName: sourceAttacker.name, rolls: pa.rolls, rollValue: totalRollValue, bonus: pa.staticBonus, totalValue, effectType, cardName: effectSource.name, targetName: target.name, wasDefeated });
+            }
+        }
+        
+        player.pendingAction = null;
+        if (!Object.values(room.players).some(p => p.pendingAction?.actionType === 'levelUp')) {
+            Object.values(room.players).forEach(p => {
+                p.stats = this.calculatePlayerStats(p, room.gameState.partyHope);
+            });
+            this.emitGameState(room.id);
+        }
+    }
+    
+    _applyStatusEffect(room, target, statusName, duration) {
+        const statusDef = gameData.statusEffectDefinitions[statusName];
+        if (!statusDef) return;
+
+        const existingEffect = target.statusEffects?.find(e => e.name === statusName);
+        if (existingEffect) {
+            existingEffect.duration = Math.max(existingEffect.duration, duration);
+        } else {
+             if (!target.statusEffects) target.statusEffects = [];
+            target.statusEffects.push({
+                name: statusName,
+                duration: duration,
+                ...statusDef
+            });
+        }
+        
+        if (target.class) {
+            target.stats = this.calculatePlayerStats(target, room.gameState.partyHope);
+        }
     }
     
     resolveGuard(room, player) {
@@ -1011,15 +1419,90 @@ class GameManager {
     }
     
     resolveUseAbility(room, player, ability) {
-        if (player.currentAp < ability.apCost || player.usedAbilityThisTurn) return;
+        if (player.currentAp < ability.apCost) return;
+        
+        if (player.usedAbilityThisTurn && ability.apCost === 0) {
+             const playerSocket = io.sockets.sockets.get(player.id);
+             if (playerSocket) playerSocket.emit('actionError', 'You can only use that ability once per turn.');
+            return;
+        }
+
         player.currentAp -= ability.apCost;
-        player.usedAbilityThisTurn = true;
-        // Logic for specific abilities would go here...
-        room.chatLog.push({ type: 'action-good', playerName: player.name, text: `${player.name} uses ${ability.name}!`, timestamp: Date.now() });
-        this.emitGameState(room.id);
+        if (ability.apCost === 0) {
+            player.usedAbilityThisTurn = true;
+        }
+
+        const effect = ability.effect;
+        if (!effect) {
+             this.emitGameState(room.id);
+             return;
+        }
+
+        let logText = `${player.name} uses ${ability.name}!`;
+
+        switch (effect.type) {
+            case 'buff': // For Barbarian, Ranger, Rogue, Warrior
+                this._applyStatusEffect(room, player, effect.status, effect.duration);
+                logText += ` ${gameData.statusEffectDefinitions[effect.status]?.description || ''}`;
+                room.chatLog.push({ type: 'action-good', playerName: player.name, text: logText, timestamp: Date.now() });
+                player.stats = this.calculatePlayerStats(player, room.gameState.partyHope);
+                this.emitGameState(room.id);
+                break;
+
+            case 'heal': // For Cleric
+                const parsed = this.parseDiceString(effect.dice);
+                const statBonus = effect.statBonus ? (player.stats[effect.statBonus] || 0) : 0;
+                const staticBonus = parsed.bonus + statBonus + player.stats.healingPower;
+
+                player.pendingAction = {
+                    actionType: 'abilityEffectRoll',
+                    ability: ability,
+                    effect: effect,
+                    targetId: player.id, // self-target
+                    rolls: [],
+                    diceToRoll: parsed.dice,
+                    staticBonus: staticBonus,
+                    totalDice: parsed.dice.length,
+                    title: ability.name,
+                    sourceAttacker: { id: player.id, name: player.name, isPlayer: true }
+                };
+
+                room.chatLog.push({ type: 'action', playerName: player.name, text: logText, timestamp: Date.now() });
+                this._startOrContinueDiceSequence(room, player);
+                this.emitGameState(room.id);
+                break;
+                
+            case 'resource': // For Mage
+                if (effect.resource === 'ap') {
+                    player.currentAp = Math.min(player.stats.maxAP, player.currentAp + effect.amount);
+                    logText += ` They recover ${effect.amount} AP.`;
+                }
+                room.chatLog.push({ type: 'action-good', playerName: player.name, text: logText, timestamp: Date.now() });
+                this.emitGameState(room.id);
+                break;
+        }
     }
     
     // --- 3.8. Loot & Item Generation ---
+    _grantXpForKill(room, killer, monster) {
+        if (!monster.xpValue || !killer || !killer.class) return;
+
+        room.gameState.enemiesDefeatedThisRun = (room.gameState.enemiesDefeatedThisRun || 0) + 1;
+        killer.enemiesDefeated = (killer.enemiesDefeated || 0) + 1;
+
+        const explorers = Object.values(room.players).filter(p => p.role === 'Explorer' && !p.isDowned);
+        if (explorers.length === 0) return;
+
+        const xpPerPlayer = Math.floor(monster.xpValue / explorers.length);
+        room.chatLog.push({ type: 'system-good', text: `The party gains ${monster.xpValue} XP for defeating the ${monster.name}!`, timestamp: Date.now() });
+        
+        explorers.forEach(p => this._addXpToPlayer(room, p, xpPerPlayer));
+
+        if (!explorers.some(p => p.pendingAction?.actionType === 'levelUp')) {
+            this.emitGameState(room.id);
+        }
+    }
+
     checkForLootDrop(room, monster) {
         if (Math.random() * 100 < room.settings.lootDropRate) {
             const tier = monster.tier || 1; // Assume tier 1 if not specified
@@ -1099,6 +1582,42 @@ class GameManager {
     }
 
     // --- 3.9. Event & Challenge Handling ---
+    resolveLevelUpChoice(socket, { player, room, payload }) {
+        if (!player.pendingAction || player.pendingAction.actionType !== 'levelUp') return;
+
+        // Apply level up benefits
+        player.level++;
+        player.xp -= player.xpToNextLevel;
+        player.xpToNextLevel = Math.floor(player.xpToNextLevel * 1.5);
+        player.inRunStatBonuses[payload.stat]++;
+        
+        player.stats = this.calculatePlayerStats(player, room.gameState.partyHope);
+        player.stats.currentHp = player.stats.maxHp; // Full heal
+
+        room.chatLog.push({ type: 'system-good', playerName: player.name, text: `${player.name} reached Level ${player.level} and increased their ${payload.stat.toUpperCase()}!`, timestamp: Date.now() });
+        player.pendingAction = null; // Clear this player's action first
+
+        // Check for chained level up for THIS player
+        if (player.xp >= player.xpToNextLevel) {
+            this._addXpToPlayer(room, player, 0); // Re-trigger the prompt for the same player.
+            this.emitGameState(room.id); // Update UI
+            return;
+        }
+
+        // Now, check if anyone else is still pending a level up.
+        const anotherPlayerIsLeveling = Object.values(room.players).some(p => p.pendingAction?.actionType === 'levelUp');
+
+        if (!anotherPlayerIsLeveling) {
+            room.gameState.isPaused = false;
+            room.gameState.pauseReason = '';
+            // The game loop was paused. We need to kickstart it again.
+            this.moveToNextTurn(room);
+        } else {
+            // Someone else is still leveling up. The game remains paused. Just update the UI.
+            this.emitGameState(room.id);
+        }
+    }
+
     resolveDiscoveryRoll(room, player) {
         const roll = this.rollDice('1d20');
         io.to(room.id).emit('discoveryRollResolved', { rollerId: player.id, rollerName: player.name, roll });
@@ -1140,14 +1659,21 @@ class GameManager {
         const { source, type } = this._getSkillCheckContext(room, player);
         if (!source) return;
 
+        // Check for items that grant advantage
+        const advantageItem = player.hand.find(c => c.effect?.grantsAdvantage && c.relevantSkill === source.skill);
+        const hasAdvantage = !!advantageItem;
+
+
         io.to(room.id).emit('promptSkillCheckRoll', {
             rollerId: player.id,
             rollerName: player.name,
             title: `Skill Check: ${source.description}`,
             description: `Rolling a ${source.skill.toUpperCase()} check against a DC of ${source.dc}.`,
-            dice: '1d20',
+            dice: 'd20',
             bonus: player.stats[source.skill] || 0,
             targetAC: source.dc,
+            hasAdvantage: hasAdvantage,
+            relevantItemName: advantageItem ? advantageItem.name : null
         });
     }
 
@@ -1156,15 +1682,23 @@ class GameManager {
             const { source, type } = this._getSkillCheckContext(room, player, payload.interactionData);
             if (!source) return io.to(room.id).emit('diceRollError');
     
-            const roll = this.rollDice('1d20');
+            const roll1 = this.rollDie('d20');
+            const roll2 = payload.hasAdvantage ? this.rollDie('d20') : roll1;
+            const roll = Math.max(roll1, roll2);
+
             const bonus = player.stats[source.skill] || 0;
             const total = roll + bonus;
             const outcome = total >= source.dc ? "Success" : "Failure";
     
             let resultText = `${player.name} attempts the check... It's a ${outcome}! (Rolled ${roll} + ${bonus} vs DC ${source.dc})`;
+            if(payload.hasAdvantage) resultText += ` with advantage (rolls: ${roll1}, ${roll2})`;
             room.chatLog.push({ type: outcome === 'Success' ? 'action-good' : 'system-bad', rollerName: player.name, text: resultText, timestamp: Date.now() });
             io.to(room.id).emit('skillCheckResolved', { roll, bonus, total, targetAC: source.dc, outcome });
     
+            if (outcome === 'Success') {
+                this._addXpToPlayer(room, player, 10);
+            }
+
             const resultAction = outcome === 'Success' ? source.success : source.failure;
     
             if (resultAction) {
@@ -1173,7 +1707,7 @@ class GameManager {
                         room.gameState.board.monsters.forEach(m => {
                             const damage = this.rollDice(resultAction.value);
                             m.currentHp -= damage;
-                            if (m.currentHp <= 0) this._addXpToPlayer(room, player, m.xpValue);
+                            if (m.currentHp <= 0) this._grantXpForKill(room, player, m);
                         });
                         room.gameState.board.monsters = room.gameState.board.monsters.filter(m => m.currentHp > 0);
                         break;
@@ -1207,7 +1741,7 @@ class GameManager {
                 room.gameState.skillChallenge.isActive = false;
             }
     
-            this.emitGameState(room.id);
+            if (!player.pendingAction) this.emitGameState(room.id);
         } catch(e) {
              console.error("Error resolving skill check:", e);
              io.to(room.id).emit('diceRollError');
@@ -1231,15 +1765,20 @@ class GameManager {
         };
 
         const firstStage = interaction.stages ? interaction.stages[0] : interaction;
+        const advantageItem = player.hand.find(c => c.effect?.grantsAdvantage && c.relevantSkill === firstStage.skill);
+        const hasAdvantage = !!advantageItem;
+
 
         io.to(room.id).emit('promptSkillCheckRoll', {
             rollerId: player.id,
             rollerName: player.name,
             title: `Skill Check: ${interactionName}`,
             description: firstStage.description || `Rolling a ${firstStage.skill.toUpperCase()} check.`,
-            dice: '1d20',
+            dice: 'd20',
             bonus: player.stats[firstStage.skill] || 0,
             targetAC: firstStage.dc,
+            hasAdvantage: hasAdvantage,
+            relevantItemName: advantageItem ? advantageItem.name : null,
             interactionData: { cardId, interactionName }
         });
 
@@ -1258,7 +1797,10 @@ io.on('connection', (socket) => {
     socket.on('equipItem', (data) => gameManager.equipItem(socket, data));
     socket.on('endTurn', () => {
         const room = gameManager.findRoomBySocket(socket);
-        if (room) gameManager.endCurrentTurn(room.id);
+        const player = room?.players[socket.id];
+        if (room && player && !player.pendingAction) {
+            gameManager.beginEndOfTurnPhase(room, player);
+        }
     });
     socket.on('playerAction', (payload) => gameManager.resolvePlayerAction(socket, payload));
     socket.on('chatMessage', (data) => {

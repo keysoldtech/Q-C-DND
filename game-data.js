@@ -1,4 +1,3 @@
-
 // This file defines all static game data, including character classes, cards (items, spells, monsters, etc.),
 // NPC dialogue, skill challenges, and other game constants. It is used exclusively by the server (`server.js`) to populate
 // the game world and manage game mechanics. It is not sent to the client.
@@ -22,21 +21,28 @@
 
 // --- 1. CLASSES ---
 const classes = {
-    Barbarian: { baseHp: 24, baseDamageBonus: 4, baseShieldBonus: 0, baseAP: 3, healthDice: 4, stats: { str: 4, dex: 1, con: 3, int: 0, wis: 0, cha: 1 }, primaryStat: 'str', ability: { name: 'Rage', apCost: 1, description: 'Enter a rage. Gain +4 damage on all attacks this turn.' } },
-    Cleric:    { baseHp: 20, baseDamageBonus: 1, baseShieldBonus: 3, baseAP: 2, healthDice: 3, stats: { str: 1, dex: 0, con: 2, int: 1, wis: 4, cha: 2 }, primaryStat: 'wis', ability: { name: 'Divine Heal', apCost: 1, description: 'Heal yourself for 1d8 + WIS HP.' } },
-    Mage:      { baseHp: 18, baseDamageBonus: 1, baseShieldBonus: 2, baseAP: 2, healthDice: 2, stats: { str: 0, dex: 1, con: 1, int: 4, wis: 2, cha: 1 }, primaryStat: 'int', ability: { name: 'Arcane Recovery', apCost: 0, description: 'Regain 1 AP. Usable once per turn.' } },
-    Ranger:    { baseHp: 20, baseDamageBonus: 2, baseShieldBonus: 2, baseAP: 2, healthDice: 3, stats: { str: 1, dex: 4, con: 2, int: 1, wis: 3, cha: 0 }, primaryStat: 'dex', ability: { name: 'Hunter\'s Mark', apCost: 1, description: 'Mark a target. Your next attack against it has +5 to hit.' } },
-    Rogue:     { baseHp: 18, baseDamageBonus: 3, baseShieldBonus: 1, baseAP: 3, healthDice: 2, stats: { str: 1, dex: 4, con: 1, int: 2, wis: 0, cha: 3 }, primaryStat: 'dex', ability: { name: 'Sneak Attack', apCost: 1, description: 'Your next attack this turn deals an extra 1d6 damage.' } },
-    Warrior:   { baseHp: 22, baseDamageBonus: 2, baseShieldBonus: 4, baseAP: 3, healthDice: 4, stats: { str: 3, dex: 2, con: 4, int: 0, wis: 1, cha: 1 }, primaryStat: 'str', ability: { name: 'Power Surge', apCost: 1, description: 'Your next attack has +2 to hit and +2 damage.' } },
+    Barbarian: { baseHp: 20, baseDamageBonus: 0, baseShieldBonus: 0, baseAP: 3, healthDice: 4, stats: { str: 4, dex: 2, con: 4, int: 0, wis: 0, cha: 1 }, primaryStat: 'str', ability: { name: 'Rage', apCost: 1, description: 'Enter a rage. Gain +4 damage on all attacks this turn.', effect: { type: 'buff', status: 'Raging', duration: 2, target: 'self' } } },
+    Cleric:    { baseHp: 18, baseDamageBonus: 0, baseShieldBonus: 1, baseAP: 2, healthDice: 3, stats: { str: 2, dex: 0, con: 3, int: 1, wis: 4, cha: 2 }, primaryStat: 'wis', ability: { name: 'Divine Heal', apCost: 1, description: 'Heal yourself for 1d8 + WIS HP.', effect: { type: 'heal', dice: '1d8', statBonus: 'wis', target: 'self' } } },
+    Mage:      { baseHp: 15, baseDamageBonus: 0, baseShieldBonus: 0, baseAP: 2, healthDice: 2, stats: { str: 0, dex: 2, con: 2, int: 5, wis: 2, cha: 1 }, primaryStat: 'int', ability: { name: 'Arcane Recovery', apCost: 0, description: 'Regain 1 AP. Usable once per turn.', effect: { type: 'resource', resource: 'ap', amount: 1 } } },
+    Ranger:    { baseHp: 18, baseDamageBonus: 0, baseShieldBonus: 1, baseAP: 2, healthDice: 3, stats: { str: 1, dex: 4, con: 3, int: 1, wis: 3, cha: 0 }, primaryStat: 'dex', ability: { name: 'Hunter\'s Mark', apCost: 1, description: 'Mark a target. Your next attack against it has +5 to hit.', effect: { type: 'buff', status: 'Hunter\'s Mark Ready', duration: 2, target: 'self' } } },
+    Rogue:     { baseHp: 16, baseDamageBonus: 0, baseShieldBonus: 0, baseAP: 3, healthDice: 2, stats: { str: 1, dex: 5, con: 2, int: 2, wis: 0, cha: 3 }, primaryStat: 'dex', ability: { name: 'Sneak Attack', apCost: 1, description: 'Your next attack this turn deals an extra 1d6 damage.', effect: { type: 'buff', status: 'Sneak Attack Ready', duration: 2, target: 'self' } } },
+    Warrior:   { baseHp: 20, baseDamageBonus: 0, baseShieldBonus: 1, baseAP: 3, healthDice: 4, stats: { str: 5, dex: 1, con: 4, int: 0, wis: 1, cha: 1 }, primaryStat: 'str', ability: { name: 'Power Surge', apCost: 1, description: 'Your next attack has +2 to hit and +2 damage.', effect: { type: 'buff', status: 'Power Surge Ready', duration: 2, target: 'self' } } },
 };
 
 // --- 2. STATUS EFFECT DEFINITIONS ---
 const statusEffectDefinitions = {
+    'Engulfed': { cannotAct: true, description: 'Engulfed by the cube, taking acid damage.', trigger: 'start', damage: '1d6', saveDC: 13, saveStat: 'str', saveMessage: 'tries to escape the cube!' },
+    'Frightened': { cannotAct: true, description: 'Cannot take actions for 1 turn.', trigger: 'end', saveDC: 13, saveStat: 'wis', saveMessage: 'tries to regain their courage!' },
+    'Hunter\'s Mark Ready': { bonuses: { hitBonus: 5 }, consumesOn: 'attack', description: 'Your next attack has +5 to hit.' },
+    'Obscured': { bonuses: { shieldBonus: 4 }, description: 'You are obscured by smoke, making you harder to hit (+4 Shield Bonus).' },
+    'On Fire': { trigger: 'start', damage: '1d6', description: 'Takes 1d6 damage at the start of their turn.', trigger: 'end', saveDC: 12, saveStat: 'dex', saveMessage: 'tries to put out the flames!' },
     'Poisoned': { trigger: 'start', damage: '1d4', description: 'Takes 1d4 damage at the start of their turn.' },
-    'Stunned': { cannotAct: true, description: 'Cannot take actions.' },
-    'On Fire': { trigger: 'start', damage: '1d6', description: 'Takes 1d6 damage at the start of their turn.'},
-    'Frightened': { cannotAct: true, description: 'Cannot take actions for 1 turn.' },
-    'Restrained': { cannotAct: true, description: 'Cannot move or take actions.' }
+    'Power Surge Ready': { bonuses: { hitBonus: 2, damageBonus: 2 }, consumesOn: 'attack', description: 'Your next attack has +2 to hit and +2 damage.' },
+    'Raging': { bonuses: { damageBonus: 4 }, description: 'Dealing +4 damage on all attacks this turn.' },
+    'Restrained': { cannotAct: true, description: 'Cannot move or take actions.', trigger: 'end', saveDC: 14, saveStat: ['str', 'dex'], saveMessage: 'tries to break free!' },
+    'Sneak Attack Ready': { extraDamageDice: '1d6', consumesOn: 'attack', description: 'Your next attack deals an extra 1d6 damage.' },
+    'Stunned': { cannotAct: true, description: 'Cannot take actions.', trigger: 'end', saveDC: 13, saveStat: 'con', saveMessage: 'tries to shake off the stun!' },
+    'Vulnerable': { grantsAdvantageToNextAttacker: true, consumesOn: 'attacked', description: 'The next attack against this creature has advantage.' }
 };
 
 // --- 3. ACTION COSTS ---
@@ -88,11 +94,11 @@ const magicalAffixes = [
 // --- 6.1. Weapon Cards ---
 const weaponCards = [
     { name: "Axechuck", type: "Weapon", apCost: 1, class: ["Warrior", "Barbarian", "Ranger"], effect: { dice: "1d6", description: "Thrown (20/60), Special: Returning Edge - Returns to hand at end of turn (If thrown and hand free)." } },
-    { name: "Balanced Steel", type: "Weapon", apCost: 2, class: ["Warrior", "Rogue", "Ranger"], effect: { dice: "1d8", description: "Versatile (1d10), Special: Guard Breaker - Ignore 1 point of target's Shield Bonus (Versatile only, 1/turn)." } },
+    { name: "Balanced Steel", type: "Weapon", apCost: 2, class: ["Warrior", "Rogue", "Ranger"], effect: { dice: "1d8", description: "Versatile (1d10), Special: Guard Breaker - Deals +2 damage to targets with active Shield HP." } },
     { name: "Bolt Sprinter", type: "Weapon", apCost: 2, class: ["Rogue", "Ranger"], effect: { dice: "1d8", description: "Ammunition, Loading, Special: Steady Aim - First attack on next turn deals +1d4 damage (If used Brace action this turn)." } },
     { name: "Bone Thumper", type: "Weapon", apCost: 2, class: ["Barbarian", "Warrior", "Cleric"], effect: { dice: "1d6", description: "Special: Solid Strike - Deal an additional 1 damage (When hitting target with Shield Bonus from armor, not shield)." } },
-    { name: "Doomcleaver", type: "Weapon", apCost: 2, class: ["Barbarian", "Warrior"], effect: { dice: "2d6", description: "Two-Handed, Heavy, Special: Savage Chop - Make 1 additional melee attack vs same target (Natural 20 on attack roll)." } },
-    { name: "Duelist's Point", type: "Weapon", apCost: 1, class: ["Rogue", "Warrior"], effect: { dice: "1d8", description: "Finesse, Special: Opening Flourish - First successful attack deals +1d4 damage (If first creature to attack target in combat)." } },
+    { name: "Doomcleaver", type: "Weapon", apCost: 2, class: ["Barbarian", "Warrior"], effect: { dice: "2d6", description: "Two-Handed, Heavy, Special: Savage Chop - Make 1 additional melee attack vs same target on a natural 20 attack roll." } },
+    { name: "Duelist's Point", type: "Weapon", apCost: 1, class: ["Rogue", "Warrior"], effect: { dice: "1d8", description: "Finesse, Special: Opening Flourish - The first successful attack against a creature in combat deals +1d4 damage." } },
     { name: "Farstrike Bow", type: "Weapon", apCost: 2, class: ["Ranger", "Warrior"], effect: { dice: "1d8", description: "Ammunition, Heavy, Two-Handed, Special: Piercing Shot - +1 Attack Roll but ignore 1 point of target's Shield Bonus (Ranged, 1/turn)." } },
     { name: "Impact Cleaver", type: "Weapon", apCost: 2, class: ["Barbarian", "Warrior"], effect: { dice: "1d8", description: "Versatile (1d10), Heavy, Special: Momentum Swing - Increase movement speed by 5 ft until end of turn (Versatile hit)." } },
     { name: "Quick Blade", type: "Weapon", apCost: 1, class: ["Rogue", "Ranger"], effect: { dice: "1d6", description: "Finesse, Special: Fluid Motion - Can use Break Away for 0 AP (If make two attacks with this weapon on turn)." } },
@@ -129,8 +135,8 @@ const armorCards = [
 const spellCards = [
     // Level 1
     { name: "Acid Burst", type: "Spell", level: 1, apCost: 1, class: ["Mage", "Ranger"], effect: { type: "damage", dice: "1d6", target: "aoe", description: "Deals 1d6 acid damage to each creature in a 5-foot radius sphere at Far range." } },
-    { name: "Cinder Shot", type: "Spell", level: 1, apCost: 1, class: ["Mage", "Ranger"], effect: { type: "damage", dice: "1d10", target: "any-monster", description: "Deals 1d10 fire damage at Far range." } },
-    { name: "Flame Fan", type: "Spell", level: 1, apCost: 1, class: ["Mage"], effect: { type: "damage", dice: "3d6", target: "aoe", description: "Deals 3d6 fire damage in a 15-foot cone. (DEX save DC 13 for half)." } },
+    { name: "Cinder Shot", type: "Spell", level: 1, apCost: 1, class: ["Mage", "Ranger"], effect: { type: "damage", dice: "1d10", target: "any-monster", description: "Deals 1d10 fire damage at Far range. 33% chance to set the target On Fire.", chanceToApplyStatus: { status: 'On Fire', chance: 0.33 } } },
+    { name: "Flame Fan", type: "Spell", level: 1, apCost: 1, class: ["Mage"], effect: { type: "damage", dice: "3d6", target: "aoe", description: "Deals 3d6 fire damage in a 15-foot cone. (DEX save DC 13 for half). 25% chance to set targets On Fire.", chanceToApplyStatus: { status: 'On Fire', chance: 0.25 } } },
     { name: "Force Barrier", type: "Spell", level: 1, apCost: 1, class: ["Mage"], effect: { type: "buff", bonuses: { shieldBonus: 5 }, duration: 2, target: "self", description: "Increase your Shield Points by 5 until the start of your next turn." } },
     { name: "Force Darts", type: "Spell", level: 1, apCost: 1, class: ["Mage"], effect: { type: "damage", dice: "1d4+1", target: "multi-monster", description: "Deals 1d4+1 force damage to up to three targets at Far range." } },
     { name: "Frost Beam", type: "Spell", level: 1, apCost: 1, class: ["Mage", "Ranger"], effect: { type: "damage", dice: "1d8", status: "Slowed", duration: 2, target: "any-monster", description: "Deals 1d8 cold damage and reduces target's speed by 10 feet until the start of your next turn." } },
@@ -176,11 +182,11 @@ const itemCards = [
     { name: "Healing Potion", type: "Consumable", category: "Potion", apCost: 1, effect: { type: "heal", dice: "2d4+2", target: "self", description: "Heals you for 2d4+2 HP." } },
     { name: "Greater Healing Potion", type: "Consumable", category: "Potion", apCost: 1, effect: { type: "heal", dice: "4d4+4", target: "self", description: "Heals you for 4d4+4 HP." } },
     { name: "Antidote", type: "Consumable", category: "Potion", apCost: 1, effect: { type: "utility", status: "Cure Poison", target: "self", description: "Cures the Poisoned condition." } },
-    { name: "Smokebomb", type: "Consumable", category: "Utility", apCost: 1, effect: { type: "utility", description: "Creates a cloud of smoke, allowing you to disengage without provoking attacks of opportunity." } },
+    { name: "Smokebomb", type: "Consumable", category: "Utility", apCost: 1, effect: { type: 'buff', status: 'Obscured', duration: 2, target: 'self', description: 'Creates a cloud of smoke. You become Obscured for 1 round, making you harder to hit.' } },
     { name: "Alchemist's Fire", type: "Consumable", category: "Damage", apCost: 1, effect: { type: "damage", dice: "1d4", status: "On Fire", target: "any-monster", description: "Deals 1d4 fire damage and the target is set On Fire." } },
     { name: "Tanglefoot Bag", type: "Consumable", category: "Utility", apCost: 1, effect: { type: "control", status: "Restrained", duration: 1, target: "any-monster", description: "Restrains a target for 1 turn." } },
-    { name: "Scroll of Protection", type: "Consumable", category: "Scroll", apCost: 1, effect: { type: "buff", bonuses: { shieldBonus: 5 }, duration: 2, target: "self", description: "Grants a +5 shield bonus for 1 turn." } },
-    { name: "Lockpicks", type: "Item", category: "Utility", apCost: 0, relevantSkill: "dex", effect: { type: "utility", description: "Grants advantage on skill checks to disarm traps or open locks." } }
+    { name: "Scroll of Protection", type: "Consumable", category: "Scroll", apCost: 1, effect: { type: 'utility', utilityType: 'add_shield_hp', value: 5, target: "self", description: "Grants 5 temporary Shield HP for 1 round." } },
+    { name: "Lockpicks", type: "Item", category: "Utility", apCost: 0, relevantSkill: "dex", effect: { type: "utility", grantsAdvantage: true, description: "Grants advantage on skill checks to disarm traps or open locks." } }
 ];
 
 // --- 6.5. Event Cards ---
@@ -220,16 +226,17 @@ const partyEventCards = []; // Future expansion
 
 // --- 7. MONSTER DATA ---
 const allMonsters = [
-    { name: "Goblin Archer", type: "Monster", maxHp: 12, attackBonus: 4, requiredRollToHit: 13, effect: { dice: "1d6+2" }, xpValue: 10 },
-    { name: "Dire Wolf", type: "Monster", maxHp: 20, attackBonus: 5, requiredRollToHit: 14, effect: { dice: "2d6+3" }, xpValue: 15 },
-    { name: "Giant Spider", type: "Monster", maxHp: 18, attackBonus: 3, requiredRollToHit: 12, effect: { dice: "1d8+1", description: "On hit, target must succeed a DC 11 CON save or be poisoned for 1 minute." }, xpValue: 12 },
-    { name: "Orc Brute", type: "Monster", maxHp: 25, attackBonus: 5, requiredRollToHit: 15, effect: { dice: "2d8+3" }, xpValue: 20 },
-    { name: "Hobgoblin Soldier", type: "Monster", maxHp: 22, attackBonus: 4, requiredRollToHit: 16, effect: { dice: "1d10+2" }, xpValue: 18 },
-    { name: "Gelatinous Cube", type: "Monster", maxHp: 40, attackBonus: 4, requiredRollToHit: 12, effect: { dice: "2d6", description: "Engulfs the target on hit." }, xpValue: 30 },
-    { name: "Skeleton Guard", type: "Monster", maxHp: 15, attackBonus: 2, requiredRollToHit: 13, effect: { dice: "1d6" }, xpValue: 8 },
-    { name: "Cave Bear", type: "Monster", maxHp: 30, attackBonus: 6, requiredRollToHit: 14, effect: { dice: "2d10+4" }, xpValue: 25 },
-    { name: "Stone Golem", type: "Monster", maxHp: 50, attackBonus: 6, requiredRollToHit: 17, effect: { dice: "3d8+4" }, xpValue: 50, isBoss: true },
-    { name: "Lich Apprentice", type: "Monster", maxHp: 45, attackBonus: 5, requiredRollToHit: 14, effect: { dice: "3d6", description: "Casts a random level 1 spell on hit." }, xpValue: 60, isBoss: true,
+    { name: "Goblin Archer", type: "Monster", maxHp: 12, attackBonus: 4, requiredRollToHit: 13, effect: { dice: "1d6+2" }, xpValue: 10, stats: { str: 1, dex: 3, con: 1, int: 0, wis: 1, cha: 0 } },
+    { name: "Dire Wolf", type: "Monster", maxHp: 20, attackBonus: 5, requiredRollToHit: 14, effect: { dice: "2d6+3" }, xpValue: 15, stats: { str: 3, dex: 2, con: 2, int: 0, wis: 1, cha: 0 } },
+    { name: "Giant Spider", type: "Monster", maxHp: 18, attackBonus: 3, requiredRollToHit: 12, effect: { dice: "1d8+1", description: "On hit, target must succeed a DC 11 CON save or be Poisoned." }, xpValue: 12, stats: { str: 2, dex: 3, con: 2, int: 0, wis: 0, cha: 0 } },
+    { name: "Orc Brute", type: "Monster", maxHp: 25, attackBonus: 5, requiredRollToHit: 15, effect: { dice: "2d8+3" }, xpValue: 20, stats: { str: 4, dex: 1, con: 3, int: 0, wis: 0, cha: 1 } },
+    { name: "Hobgoblin Soldier", type: "Monster", maxHp: 22, attackBonus: 4, requiredRollToHit: 16, effect: { dice: "1d10+2" }, xpValue: 18, stats: { str: 3, dex: 2, con: 2, int: 1, wis: 1, cha: 1 } },
+    { name: "Gelatinous Cube", type: "Monster", maxHp: 40, attackBonus: 4, requiredRollToHit: 12, effect: { dice: "2d6", description: "On hit, the target is Engulfed." }, xpValue: 30, stats: { str: 2, dex: 0, con: 4, int: 0, wis: 0, cha: 0 } },
+    { name: "Skeleton Guard", type: "Monster", maxHp: 15, attackBonus: 2, requiredRollToHit: 13, effect: { dice: "1d6" }, xpValue: 8, stats: { str: 1, dex: 2, con: 1, int: 0, wis: 0, cha: 0 } },
+    { name: "Cave Bear", type: "Monster", maxHp: 30, attackBonus: 6, requiredRollToHit: 14, effect: { dice: "2d10+4" }, xpValue: 25, stats: { str: 4, dex: 1, con: 3, int: 0, wis: 1, cha: 0 } },
+    { name: "Stone Golem", type: "Monster", maxHp: 50, attackBonus: 6, requiredRollToHit: 17, effect: { dice: "3d8+4" }, xpValue: 50, isBoss: true, stats: { str: 5, dex: 0, con: 5, int: 0, wis: 0, cha: 0 } },
+    { name: "Lich Apprentice", type: "Monster", maxHp: 45, attackBonus: 5, requiredRollToHit: 14, effect: { dice: "3d6", description: "On hit, casts a random level 1 spell on the target." }, xpValue: 60, isBoss: true,
+      stats: { str: 1, dex: 2, con: 2, int: 4, wis: 3, cha: 2 },
       abilities: [
           { name: "Ray of Sickness", type: 'damage', dice: '2d8', cooldown: 3, description: 'Fires a sickening green ray.' },
           { name: "Paralyzing Touch", type: 'control', status: 'Stunned', duration: 2, cooldown: 4, description: 'Touches a target to stun them.' }
